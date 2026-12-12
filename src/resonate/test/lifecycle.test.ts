@@ -1,0 +1,717 @@
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { isValidId, joinId, parentOf, uuidv5 } from "../id.js";
+import { constant, executeUntilBlocked, exponential, linear, options, type Context, type Workflow } from "../sdk.js";
+import { Store, type OutboxEntry, type PromiseRecord, type SqlLike } from "../store.js";
+
+function makeSql(): SqlLike {
+  const db = new DatabaseSync(":memory:");
+  return {
+    exec(query: string, ...bindings: unknown[]) {
+      if (bindings.length === 0 && query.includes("CREATE TABLE")) {
+        db.exec(query);
+        return { toArray: () => [] };
+      }
+      const stmt = db.prepare(query);
+      const args = bindings as (string | number | null | Uint8Array)[];
+      if (/^\s*SELECT\b|\bRETURNING\b/i.test(query)) {
+        return { toArray: () => stmt.all(...args) };
+      }
+      stmt.run(...args);
+      return { toArray: () => [] };
+    },
+  };
+}
+
+class FakeDo {
+  readonly store: Store;
+  private runCount = 0;
+
+  constructor(
+    readonly id: string,
+    private cluster: FakeCluster,
+    retentionMs = 10_000,
+  ) {
+    const sql = makeSql();
+    Store.migrate(sql);
+    this.store = new Store(sql, id, undefined, retentionMs);
+  }
+
+  async create(req: { id?: string; param?: unknown; tags?: Record<string, string>; timeoutAt?: number }): Promise<PromiseRecord> {
+    const id = req.id ?? this.id;
+    const { promise, created } = this.store.createPromiseInternal(
+      id,
+      req.param,
+      req.tags ?? {},
+      req.timeoutAt ?? this.cluster.now + 60_000,
+      this.cluster.now,
+    );
+    if (created && id === this.id && promise.state === "pending" && this.workflowOf(promise)) {
+      await this.run();
+    }
+    return this.store.getInternal(id)!;
+  }
+
+  async settle(id: string, state: "resolved" | "rejected" | "rejected_canceled", value?: unknown): Promise<PromiseRecord | undefined> {
+    const res = this.store.settlePromiseInternal(id, state, value, this.cluster.now);
+    if (res.wake) await this.run();
+    return res.promise;
+  }
+
+  registerCallback(id: string, address: string) {
+    return this.store.registerCallbackExternal(id, address);
+  }
+
+  async execute(promise?: PromiseRecord): Promise<void> {
+    let wake = promise === undefined;
+    if (promise && promise.state !== "pending") {
+      if (this.store.settlePromiseExternal(promise.id, promise.state, promise.value, promise.settledAt ?? this.cluster.now, this.cluster.now)) {
+        wake = true;
+      }
+    }
+    if (wake) await this.run();
+  }
+
+  async alarm(): Promise<void> {
+    const s = this.store.sweep(this.cluster.now);
+    if (s.wake) await this.run();
+  }
+
+  async flushOutbox(drop = false): Promise<OutboxEntry[]> {
+    const { entries, wake } = this.store.claimOutbox(this.cluster.now);
+    if (wake) await this.run();
+    if (drop) return entries;
+    for (const e of entries) await this.deliver(e);
+    return entries;
+  }
+
+  private async deliver(entry: OutboxEntry): Promise<void> {
+    const name = entry.address.slice("do://RESONATE/".length);
+    const peer = this.cluster.get(name);
+    if (entry.kind === "create") {
+      const p = entry.payload as { id: string; param: unknown; tags: Record<string, string>; timeoutAt: number };
+      const res = await peer.create(p);
+      this.store.confirmOutbox(entry.key);
+      if (res.state !== "pending") {
+        if (this.store.settlePromiseExternal(res.id, res.state, res.value, res.settledAt ?? this.cluster.now, this.cluster.now)) await this.run();
+      }
+    } else if (entry.kind === "registerCallback") {
+      const p = entry.payload as { id: string; address: string };
+      const res = peer.registerCallback(p.id, p.address);
+      this.store.confirmOutbox(entry.key);
+      if (!res) {
+        if (this.store.settlePromiseExternal(p.id, "rejected", "External promise not found", this.cluster.now, this.cluster.now)) await this.run();
+      } else if (res.state !== "pending") {
+        if (this.store.settlePromiseExternal(res.id, res.state, res.value, res.settledAt ?? this.cluster.now, this.cluster.now)) {
+          await this.run();
+        }
+      }
+    } else if (entry.kind === "execute") {
+      const p = entry.payload as { promise: PromiseRecord };
+      await peer.execute(p.promise);
+      this.store.confirmOutbox(entry.key);
+    }
+  }
+
+  private workflowOf(p: PromiseRecord): { fn: Workflow<unknown>; args: unknown[] } | undefined {
+    const param = p.param as { func?: string; args?: unknown[] } | undefined;
+    if (!param?.func) return undefined;
+    const fn: Workflow<unknown> | undefined = Object.hasOwn(this.cluster.workflows, param.func) ? this.cluster.workflows[param.func] : undefined;
+    return fn ? { fn, args: param.args ?? [] } : undefined;
+  }
+
+  async run(): Promise<void> {
+    const root = this.store.getInternal(this.id);
+    if (!root || root.state !== "pending") return;
+    const wf = this.workflowOf(root);
+    if (!wf) return;
+    if (!this.store.acquireTask(this.cluster.now, 30_000)) return;
+    this.runCount++;
+    const outcome = await executeUntilBlocked({
+      store: this.store,
+      now: () => this.cluster.now,
+      env: {},
+      service: "RESONATE",
+      workflow: wf.fn,
+      args: wf.args,
+    });
+    if (outcome.kind === "halted") this.store.haltTask(outcome.reason);
+    else if (outcome.kind === "blocked") this.store.suspendTask();
+  }
+
+  get runs() {
+    return this.runCount;
+  }
+}
+
+class FakeCluster {
+  now = 1_000_000;
+  dos = new Map<string, FakeDo>();
+
+  constructor(readonly workflows: Record<string, Workflow<unknown>>) {}
+
+  get(id: string): FakeDo {
+    let d = this.dos.get(id);
+    if (!d) {
+      d = new FakeDo(id, this);
+      this.dos.set(id, d);
+    }
+    return d;
+  }
+
+  async drainOutboxes(): Promise<void> {
+    for (let round = 0; round < 10; round++) {
+      let moved = false;
+      for (const d of [...this.dos.values()]) {
+        const claimed = await d.flushOutbox();
+        if (claimed.length > 0) moved = true;
+      }
+      if (!moved) break;
+    }
+  }
+}
+
+async function main() {
+  const stepCalls: string[] = [];
+
+  const workflows: Record<string, Workflow<unknown>> = {
+    *countdown(ctx: Context, n: number) {
+      const log: number[] = [];
+      for (let i = n; i > 0; i--) {
+        const v = yield* ctx.run(() => {
+          stepCalls.push(`cd:${ctx.id}:${i}`);
+          return i;
+        });
+        log.push(v);
+        yield* ctx.sleep(1000);
+      }
+      return log;
+    },
+
+    *double(ctx: Context, x: number) {
+      return yield* ctx.run(() => x * 2);
+    },
+
+    *fanout(ctx: Context, xs: number[]) {
+      const futures = [];
+      for (const x of xs) futures.push(yield* ctx.beginRpc<number>("double", x));
+      return yield* ctx.all(futures);
+    },
+
+    *singleAll(ctx: Context, x: number) {
+      const f = yield* ctx.beginRpc<number>("double", x);
+      return yield* ctx.all([f]);
+    },
+
+    *fireAndForget(ctx: Context, x: number) {
+      const f = yield* ctx.beginRpc<number>("double", x);
+      return f.id;
+    },
+
+    *approval(ctx: Context) {
+      const p = yield* ctx.promise<string>({ id: "approve", timeout: 5000 });
+      return yield* p;
+    },
+
+    *earlySettle(ctx: Context) {
+      yield* ctx.sleep(500);
+      const p = yield* ctx.promise<string>({ id: "sig" });
+      return yield* p;
+    },
+
+    *rpcWithOverride(ctx: Context, childId: string, x: number) {
+      return yield* ctx.rpc<number>("double", x, options({ id: childId }));
+    },
+
+    *nestedRun(ctx: Context, x: number) {
+      return yield* ctx.run(function* (sub: Context) {
+        const a = yield* sub.run(() => x + 1);
+        yield* sub.sleep(500);
+        const b = yield* sub.run(() => a * 10);
+        return b;
+      });
+    },
+
+    *catchStepError(ctx: Context) {
+      try {
+        yield* ctx.run(() => {
+          throw new Error("boom");
+        });
+        return "unreachable";
+      } catch (e) {
+        return `caught:${(e as Error).message}`;
+      }
+    },
+
+    *parallelBeginRun(ctx: Context) {
+      const order: string[] = [];
+      const a = yield* ctx.beginRun(async () => {
+        order.push("a:start");
+        await new Promise((r) => setTimeout(r, 30));
+        order.push("a:end");
+        return 10;
+      });
+      const b = yield* ctx.beginRun(async () => {
+        order.push("b:start");
+        await new Promise((r) => setTimeout(r, 5));
+        order.push("b:end");
+        return 20;
+      });
+      const vals = yield* ctx.all([a, b]);
+      return { vals, order };
+    },
+
+    *beginRunMixedSleep(ctx: Context) {
+      const slow = yield* ctx.beginRun(function* (sub: Context) {
+        yield* sub.sleep(500);
+        return yield* sub.run(() => {
+          stepCalls.push("br:slow");
+          return "slow-ok";
+        });
+      });
+      const fast = yield* ctx.beginRun(() => {
+        stepCalls.push("br:fast");
+        return "fast-ok";
+      });
+      return yield* ctx.all([slow, fast]);
+    },
+
+    *fooStructured(ctx: Context) {
+      const bars = [];
+      for (let i = 1; i <= 10; i++) {
+        bars.push(
+          yield* ctx.beginRun(function* bar(bctx: Context, n: number) {
+            yield* bctx.beginRun(function* bg(bgCtx: Context) {
+              yield* bgCtx.sleep(500);
+              return yield* bgCtx.run(() => {
+                stepCalls.push(`bg:${n}`);
+                return n;
+              });
+            });
+            const baz = yield* bctx.beginRun(function* bazFn(zctx: Context) {
+              const internal = yield* zctx.beginRun(async () => {
+                await new Promise((r) => setTimeout(r, 5));
+                return n * 10;
+              });
+              const rpc = yield* zctx.beginRpc<number>("double", n);
+              const rv = yield* rpc;
+              const iv = yield* internal;
+              return rv + iv;
+            });
+            return yield* baz;
+          }, i),
+        );
+      }
+      return yield* ctx.all(bars);
+    },
+  };
+
+  {
+    const c = new FakeCluster(workflows);
+    const d = c.get("cd1");
+    await d.create({ param: { func: "countdown", args: [3] } });
+    assert.equal(d.store.getInternal("cd1")!.state, "pending");
+    assert.deepEqual(stepCalls, ["cd:cd1:3"]);
+    c.now += 1000;
+    await d.alarm();
+    assert.deepEqual(stepCalls, ["cd:cd1:3", "cd:cd1:2"]);
+    c.now += 1000;
+    await d.alarm();
+    assert.deepEqual(stepCalls, ["cd:cd1:3", "cd:cd1:2", "cd:cd1:1"]);
+    c.now += 1000;
+    await d.alarm();
+    const done = d.store.getInternal("cd1")!;
+    assert.equal(done.state, "resolved");
+    assert.deepEqual(done.value, [3, 2, 1]);
+    assert.equal(stepCalls.length, 3);
+  }
+
+  {
+    const c = new FakeCluster(workflows);
+    const d = c.get("nested1");
+    await d.create({ param: { func: "nestedRun", args: [4] } });
+    assert.equal(d.store.getInternal("nested1")!.state, "pending");
+    c.now += 500;
+    await d.alarm();
+    assert.equal(d.store.getInternal("nested1")!.state, "resolved");
+    assert.equal(d.store.getInternal("nested1")!.value, 50);
+  }
+
+  {
+    const c = new FakeCluster(workflows);
+    const d = c.get("err1");
+    await d.create({ param: { func: "catchStepError", args: [] } });
+    assert.equal(d.store.getInternal("err1")!.state, "resolved");
+    assert.equal(d.store.getInternal("err1")!.value, "caught:boom");
+  }
+
+  {
+    const c = new FakeCluster(workflows);
+    const d = c.get("fan1");
+    await d.create({ param: { func: "fanout", args: [[1, 2, 3]] } });
+    assert.equal(d.store.getInternal("fan1")!.state, "pending");
+    const expectedFirst = await uuidv5("fan1:1");
+    assert.ok(d.store.getExternal(expectedFirst));
+    await c.drainOutboxes();
+    assert.ok(c.dos.has(expectedFirst));
+    assert.equal(d.store.getInternal("fan1")!.state, "resolved");
+    assert.deepEqual(d.store.getInternal("fan1")!.value, [2, 4, 6]);
+  }
+
+  {
+    const c = new FakeCluster(workflows);
+    const d = c.get("single1");
+    await d.create({ param: { func: "singleAll", args: [7] } });
+    await c.drainOutboxes();
+    assert.deepEqual(d.store.getInternal("single1")!.value, [14]);
+  }
+
+  {
+    const c = new FakeCluster(workflows);
+    const d = c.get("ff1");
+    await d.create({ param: { func: "fireAndForget", args: [9] } });
+    assert.equal(d.store.getInternal("ff1")!.state, "resolved");
+    const childId = d.store.getInternal("ff1")!.value as string;
+    const claimed = await d.flushOutbox();
+    assert.equal(claimed.length, 1);
+    assert.equal(claimed[0].kind, "create");
+    assert.equal(c.dos.get(childId)!.store.getInternal(childId)!.value, 18);
+  }
+
+  {
+    const c = new FakeCluster(workflows);
+    const a = c.get("raceA");
+    await a.create({ param: { func: "rpcWithOverride", args: ["shared-child", 21] } });
+    const nextBefore = a.store.nextAlarm();
+    assert.equal(nextBefore, c.now);
+    const dropped = await a.flushOutbox(true);
+    assert.equal(dropped.length, 1);
+    assert.equal(dropped[0].kind, "create");
+    const nextAfterDrop = a.store.nextAlarm()!;
+    assert.ok(nextAfterDrop > c.now, "nextAlarm must not spin on blocked registerCallback");
+
+    await c.get("shared-child").create({ param: { func: "double", args: [21] } });
+    assert.equal(c.get("shared-child").store.getInternal("shared-child")!.state, "resolved");
+
+    c.now = nextAfterDrop;
+    await c.drainOutboxes();
+    assert.equal(a.store.getInternal("raceA")!.state, "resolved");
+    assert.equal(a.store.getInternal("raceA")!.value, 42);
+  }
+
+  {
+    const c = new FakeCluster(workflows);
+    const a = c.get("dupA");
+    await a.create({ param: { func: "rpcWithOverride", args: ["child-dup", 5] } });
+    await c.drainOutboxes();
+    assert.equal(a.store.getInternal("dupA")!.value, 10);
+    const runsBefore = a.runs;
+    await a.execute(c.get("child-dup").store.getInternal("child-dup")!);
+    assert.equal(a.runs, runsBefore);
+  }
+
+  {
+    const c = new FakeCluster(workflows);
+    const a = c.get("hitl1");
+    await a.create({ param: { func: "approval", args: [] } });
+    assert.equal(a.store.getInternal("hitl1")!.state, "pending");
+    await a.settle("hitl1:approve", "resolved", "yes-approved");
+    assert.equal(a.store.getInternal("hitl1")!.state, "resolved");
+    assert.equal(a.store.getInternal("hitl1")!.value, "yes-approved");
+  }
+
+  {
+    const c = new FakeCluster(workflows);
+    const a = c.get("hitl-to");
+    await a.create({ param: { func: "approval", args: [] } });
+    c.now += 5000;
+    await a.alarm();
+    assert.equal(a.store.getInternal("hitl-to")!.state, "rejected");
+    assert.equal(a.store.getInternal("hitl-to")!.value, "rejected_timedout");
+  }
+
+  {
+    const c = new FakeCluster(workflows);
+    const a = c.get("early1");
+    await a.create({ param: { func: "earlySettle", args: [] } });
+    await a.create({ id: "early1:sig", tags: { "resonate:external": "true" } });
+    const runsBefore = a.runs;
+    await a.settle("early1:sig", "resolved", "pre-settled");
+    assert.equal(a.runs, runsBefore, "early settle must not spuriously wake workflow");
+    c.now += 500;
+    await a.alarm();
+    assert.equal(a.store.getInternal("early1")!.state, "resolved");
+    assert.equal(a.store.getInternal("early1")!.value, "pre-settled");
+  }
+
+  {
+    const c = new FakeCluster(workflows);
+    const b2 = c.get("gc-pending");
+    await b2.create({ tags: { "resonate:external": "true" } });
+    b2.registerCallback("gc-pending", "do://RESONATE/parent");
+    await b2.settle("gc-pending", "resolved", "ok");
+    c.now += 20_000;
+    await b2.alarm();
+    assert.ok(b2.store.getInternal("gc-pending"), "GC must wait while outbox execute is pending");
+    await b2.flushOutbox();
+    await b2.alarm();
+    assert.equal(b2.store.getInternal("gc-pending"), undefined, "GC must collect once outbox is confirmed");
+  }
+
+  {
+    const c = new FakeCluster(workflows);
+    const d = c.get("br-par");
+    await d.create({ param: { func: "parallelBeginRun", args: [] } });
+    const done = d.store.getInternal("br-par")!;
+    assert.equal(done.state, "resolved");
+    const val = done.value as { vals: number[]; order: string[] };
+    assert.deepEqual(val.vals, [10, 20]);
+    assert.equal(val.order[0], "a:start");
+    assert.equal(val.order[1], "b:start");
+    assert.equal(val.order[2], "b:end");
+    assert.equal(val.order[3], "a:end");
+  }
+
+  {
+    const c = new FakeCluster(workflows);
+    const d = c.get("br-mix");
+    await d.create({ param: { func: "beginRunMixedSleep", args: [] } });
+    assert.equal(d.store.getInternal("br-mix")!.state, "pending");
+    assert.equal(stepCalls.filter((s) => s === "br:fast").length, 1);
+    c.now += 500;
+    await d.alarm();
+    const done = d.store.getInternal("br-mix")!;
+    assert.equal(done.state, "resolved");
+    assert.deepEqual(done.value, ["slow-ok", "fast-ok"]);
+    assert.equal(stepCalls.filter((s) => s === "br:fast").length, 1, "fast beginRun must be memoized across replay");
+    assert.equal(stepCalls.filter((s) => s === "br:slow").length, 1);
+  }
+
+  {
+    const c = new FakeCluster(workflows);
+    const d = c.get("foo1");
+    await d.create({ param: { func: "fooStructured", args: [] } });
+    await c.drainOutboxes();
+    assert.equal(d.store.getInternal("foo1")!.state, "pending", "foo must stay pending while unawaited bar beginRuns sleep");
+    assert.equal(d.store.getInternal("foo1:1")!.state, "pending", "bar must not settle before its unawaited beginRun settles");
+    c.now += 500;
+    await d.alarm();
+    const done = d.store.getInternal("foo1")!;
+    assert.equal(done.state, "resolved");
+    assert.deepEqual(done.value, [12, 24, 36, 48, 60, 72, 84, 96, 108, 120]);
+    for (let i = 1; i <= 10; i++) {
+      assert.equal(stepCalls.filter((s) => s === `bg:${i}`).length, 1);
+    }
+  }
+
+  {
+    const c = new FakeCluster(workflows);
+    const d = c.get("halt1");
+    d.store.createPromiseInternal("halt1", { func: "double", args: [5] }, {}, c.now + 600_000, c.now);
+    assert.equal(d.store.getTask()!.state, "pending");
+    for (let i = 0; i < 5; i++) {
+      assert.equal(d.store.acquireTask(c.now, 30_000), true);
+      assert.equal(d.store.getTask()!.state, "acquired");
+      if (i === 0) {
+        c.now += 15_000;
+        assert.equal(d.store.heartbeatTask(c.now, 30_000), true);
+        assert.equal(d.store.getTask()!.leaseTimeoutAt, c.now + 30_000);
+      }
+      c.now += 30_000;
+      d.store.sweep(c.now);
+      if (i < 4) {
+        const t = d.store.getTask()!;
+        assert.equal(t.state, "pending");
+        assert.equal(t.retries, i + 1);
+        c.now = t.retryTimeoutAt!;
+      }
+    }
+    const halted = d.store.getTask()!;
+    assert.equal(halted.state, "halted");
+    assert.equal(halted.retries, 5);
+    assert.equal(halted.retryTimeoutAt, undefined);
+    assert.equal(halted.leaseTimeoutAt, undefined);
+    assert.equal(d.store.acquireTask(c.now, 30_000), false);
+
+    const cont = d.store.continueTask(c.now);
+    assert.equal(cont.continued, true);
+    assert.equal(cont.task!.state, "pending");
+    assert.equal(cont.task!.retries, 0);
+    await d.run();
+    assert.equal(d.store.getInternal("halt1")!.value, 10);
+    assert.equal(d.store.getTask()!.state, "fulfilled");
+  }
+
+  {
+    let calls = 0;
+    const retryWorkflows: Record<string, Workflow<unknown>> = {
+      *flaky(ctx: Context<unknown>) {
+        return yield* ctx.run(
+          () => {
+            calls++;
+            if (calls < 3) throw new Error(`boom-${calls}`);
+            return "ok-on-3";
+          },
+          options({ retryPolicy: exponential({ delay: 1_000, maxRetries: 3 }) }),
+        );
+      },
+      *exhaustReject(ctx: Context<unknown>) {
+        try {
+          return yield* ctx.run(
+            () => {
+              throw new Error("always-fails");
+            },
+            options({ retryPolicy: constant({ delay: 500, maxRetries: 2 }) }),
+          );
+        } catch (e) {
+          return `caught:${(e as Error).message}`;
+        }
+      },
+      *exhaustHalt(ctx: Context<unknown>) {
+        const before = yield* ctx.run(() => {
+          calls++;
+          return "step1";
+        });
+        const after = yield* ctx.run(
+          () => {
+            if (calls < 10) throw new Error("downstream-down");
+            return "step2";
+          },
+          options({ retryPolicy: constant({ delay: 500, maxRetries: 2 }), onExhausted: "halt" }),
+        );
+        return `${before}+${after}`;
+      },
+    };
+
+    const c = new FakeCluster(retryWorkflows);
+    const d1 = c.get("retry-ok");
+    await d1.create({ param: { func: "flaky", args: [] } });
+    assert.equal(d1.store.getInternal("retry-ok")!.state, "pending");
+    assert.equal(d1.store.getTask()!.state, "suspended");
+    assert.equal(d1.store.getInternal("retry-ok:1")!.attempts, 1);
+    assert.equal(d1.store.nextAlarm(), c.now + 1_000);
+
+    c.now += 1_000;
+    await d1.alarm();
+    assert.equal(d1.store.getInternal("retry-ok:1")!.attempts, 2);
+    assert.equal(d1.store.nextAlarm(), c.now + 2_000);
+
+    c.now += 2_000;
+    await d1.alarm();
+    assert.equal(d1.store.getInternal("retry-ok")!.state, "resolved");
+    assert.equal(d1.store.getInternal("retry-ok")!.value, "ok-on-3");
+    assert.equal(d1.store.getTask()!.state, "fulfilled");
+
+    const d2 = c.get("retry-rej");
+    await d2.create({ param: { func: "exhaustReject", args: [] } });
+    c.now += 500;
+    await d2.alarm();
+    c.now += 500;
+    await d2.alarm();
+    assert.equal(d2.store.getInternal("retry-rej")!.state, "resolved");
+    assert.equal(d2.store.getInternal("retry-rej")!.value, "caught:always-fails");
+
+    calls = 0;
+    const d3 = c.get("retry-halt");
+    await d3.create({ param: { func: "exhaustHalt", args: [] } });
+    c.now += 500;
+    await d3.alarm();
+    c.now += 500;
+    await d3.alarm();
+    assert.equal(d3.store.getInternal("retry-halt")!.state, "pending");
+    assert.equal(d3.store.getInternal("retry-halt:2")!.state, "pending");
+    assert.equal(d3.store.getTask()!.state, "halted");
+    assert.equal(d3.store.getTask()!.lastError, "downstream-down");
+    assert.equal(calls, 1, "step1 must not re-run");
+
+    calls = 10;
+    const cont = d3.store.continueTask(c.now);
+    assert.equal(cont.continued, true);
+    assert.equal(d3.store.getInternal("retry-halt:2")!.attempts, undefined);
+    await d3.run();
+    assert.equal(d3.store.getInternal("retry-halt")!.state, "resolved");
+    assert.equal(d3.store.getInternal("retry-halt")!.value, "step1+step2");
+    assert.equal(d3.store.getTask()!.state, "fulfilled");
+  }
+
+  {
+    const c = new FakeCluster(workflows);
+    const a = c.get("skewA");
+    await a.create({ param: { func: "rpcWithOverride", args: ["skew-child", 3] } });
+    assert.equal(a.store.getTask()!.state, "suspended");
+    const wake = a.store.settlePromiseExternal("skew-child", "resolved", 6, c.now + 60_000, c.now);
+    assert.equal(wake, true);
+    assert.equal(a.store.getTask()!.state, "pending");
+    assert.equal(a.store.getTask()!.retryTimeoutAt, c.now, "skewed peer settledAt must not delay task resumption");
+  }
+
+  {
+    let attempts = 0;
+    const unawaitedRetryWorkflows: Record<string, Workflow> = {
+      *bgRetryBeforeSleep(ctx: Context) {
+        const bg = yield* ctx.beginRun(
+          () => {
+            attempts++;
+            if (attempts === 1) throw new Error("transient");
+            return "bg-ok";
+          },
+          options({ retryPolicy: constant({ delay: 1_000, maxRetries: 2 }) }),
+        );
+        yield* ctx.sleep(5_000);
+        return yield* bg;
+      },
+      *badDotSeg(ctx: Context) {
+        return yield* ctx.run(() => "x", options({ id: "a.b" }));
+      },
+    };
+
+    const c = new FakeCluster(unawaitedRetryWorkflows);
+    const d = c.get("unawaited-retry");
+    await d.create({ param: { func: "bgRetryBeforeSleep", args: [] } });
+    assert.equal(attempts, 1);
+    assert.equal(d.store.getTask()!.state, "suspended");
+    assert.equal(d.store.getInternal("unawaited-retry:1")!.state, "pending");
+    assert.equal(d.store.nextAlarm(), c.now + 1_000);
+
+    c.now += 1_000;
+    await d.alarm();
+    assert.equal(attempts, 2, "alarm must wake suspended task for due retry even when blocked on another promise");
+    assert.equal(d.store.getInternal("unawaited-retry:1")!.state, "resolved");
+    assert.equal(d.store.getInternal("unawaited-retry:1")!.value, "bg-ok");
+
+    c.now += 4_000;
+    await d.alarm();
+    assert.equal(d.store.getInternal("unawaited-retry")!.state, "resolved");
+    assert.equal(d.store.getInternal("unawaited-retry")!.value, "bg-ok");
+
+    const bad = c.get("bad-seg");
+    await bad.create({ param: { func: "badDotSeg", args: [] } });
+    assert.equal(bad.store.getInternal("bad-seg")!.state, "rejected");
+  }
+
+  {
+    assert.equal(isValidId(joinId("2", ".")), false);
+    assert.equal(isValidId("2:.a"), false);
+    assert.equal(isValidId("2:a."), false);
+    assert.equal(isValidId("2:a..b"), false);
+    assert.equal(isValidId("2:a.b"), true);
+    assert.equal(parentOf("2:."), "2");
+    assert.equal(parentOf("2:a"), "2");
+    assert.equal(parentOf("2:a.b"), "2:a");
+
+    assert.equal(constant({ delay: -5, maxRetries: 3 }).next(1), 0);
+    assert.equal(constant({ delay: 100, maxRetries: 3 }).next(0), null);
+    assert.equal(linear({ delay: -5, maxRetries: 3 }).next(2), 0);
+    assert.equal(linear({ delay: 100, maxRetries: 3 }).next(0), null);
+    assert.equal(exponential({ delay: 0, factor: 2, maxDelay: 60_000, maxRetries: 10_000 }).next(2_000), 0);
+    assert.equal(exponential({ delay: -5, factor: -2, maxDelay: -10, maxRetries: 3 }).next(1), 0);
+    assert.equal(exponential({ delay: 100, factor: 2, maxDelay: 60_000, maxRetries: 3 }).next(0), null);
+  }
+
+  console.log("ok: all 22 deterministic multi-DO lifecycle, race, task halt, clock skew, ID & retry tests passed");
+}
+
+main().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});

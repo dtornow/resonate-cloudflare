@@ -1,0 +1,18 @@
+{
+  "name": "resonate-refactor-e2e",
+  "main": "e2e-worker.ts",
+  "compatibility_date": "2026-11-01",
+  "durable_objects": {
+    "bindings": [
+      { "name": "APP", "class_name": "AppService" },
+      { "name": "MATH", "class_name": "MathService" },
+      { "name": "CALLER", "class_name": "CallerDo" }
+    ]
+  },
+  "d1_databases": [
+    { "binding": "INDEX", "database_name": "resonate-index", "database_id": "00000000-0000-0000-0000-000000000000" }
+  ],
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["AppService", "MathService", "CallerDo"] }
+  ]
+}
