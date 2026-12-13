@@ -306,18 +306,27 @@ export async function executeUntilBlocked<Env>(opts: {
     settleInternal(id, child);
   }
 
+  function subscribe(pending: Future<any>[]) {
+    const t = now();
+    for (const f of pending) {
+      if (f.scope === "external" && f.address) store.awaitExternal(f.id, f.address, selfAddress, t);
+      else store.registerCallbackInternal(f.id);
+    }
+    onOutbox?.();
+  }
+
   async function drainScope(futures: Future<any>[]): Promise<boolean> {
     if (!futures.length) return false;
     await Promise.all(futures.map((f) => inFlight.get(f.id)));
-    const pending = futures.filter((f) => store.getInternal(f.id)?.state === "pending");
-    for (const f of pending) store.registerCallbackInternal(f.id);
+    const pending = futures.filter((f) => lookup(f)?.state === "pending");
+    if (pending.length) subscribe(pending);
     return pending.length > 0;
   }
 
   async function drive(promiseId: string, fn: Workflow<Env>, fnArgs: unknown[], deadline = root.timeoutAt): Promise<DriveResult> {
     if (expired(deadline)) return { status: "blocked" };
     const ctx = new Context(promiseId, env, service);
-    const scopeRuns = new Set<Future<any>>();
+    const children = new Set<Future<any>>();
     let out: unknown;
     let step: IteratorResult<Effect, unknown>;
     try {
@@ -345,7 +354,7 @@ export async function executeUntilBlocked<Env>(opts: {
           if (promise.state === "pending" && !backingOff && !halt && !inFlight.has(eff.id)) {
             inFlight.set(eff.id, runChild(eff, promise.timeoutAt).finally(() => inFlight.delete(eff.id)));
           }
-          scopeRuns.add(f);
+          children.add(f);
         }
         resume = { ok: true, value: f };
       } else if (eff.kind === "sleep") {
@@ -381,7 +390,9 @@ export async function executeUntilBlocked<Env>(opts: {
               address,
             );
             onOutbox?.();
-            resume = { ok: true, value: new Future(externalId, "external", address) };
+            const f = new Future(externalId, "external", address);
+            children.add(f);
+            resume = { ok: true, value: f };
           } catch (e) {
             resume = { ok: false, error: toError(e) };
           }
@@ -393,6 +404,7 @@ export async function executeUntilBlocked<Env>(opts: {
         const vals: unknown[] = [];
         let firstErr: Error | undefined;
         for (const f of eff.futures) {
+          children.delete(f);
           const p = lookup(f);
           if (!p || p.state === "pending") {
             pending.push(f);
@@ -402,31 +414,22 @@ export async function executeUntilBlocked<Env>(opts: {
             else if (!firstErr) firstErr = u.error;
           }
         }
-        if (firstErr) {
-          for (const f of eff.futures) scopeRuns.delete(f);
-          resume = { ok: false, error: firstErr };
-        } else if (pending.length > 0) {
-          const t = now();
-          for (const f of pending) {
-            if (f.scope === "external" && f.address) store.awaitExternal(f.id, f.address, selfAddress, t);
-            else store.registerCallbackInternal(f.id);
-          }
-          onOutbox?.();
+        if (!firstErr && pending.length) {
+          subscribe(pending);
           return { status: "blocked" };
-        } else {
-          resume = { ok: true, value: vals };
         }
+        resume = firstErr ? { ok: false, error: firstErr } : { ok: true, value: vals };
       }
 
       try {
         step = resume.ok ? out.next(resume.value) : out.throw(resume.error);
       } catch (e) {
-        if (await drainScope([...scopeRuns])) return { status: "blocked" };
+        if (await drainScope([...children])) return { status: "blocked" };
         return { status: "rejected", error: toError(e), leaf: false };
       }
     }
 
-    if (await drainScope([...scopeRuns])) return { status: "blocked" };
+    if (await drainScope([...children])) return { status: "blocked" };
     return { status: "resolved", value: step.value };
   }
 

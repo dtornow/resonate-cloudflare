@@ -225,7 +225,7 @@ async function main() {
       return yield* ctx.all([f]);
     },
 
-    *fireAndForget(ctx: Context, x: number) {
+    *implicitJoin(ctx: Context, x: number) {
       const f = yield* ctx.beginRpc<number>("double", x);
       return f.id;
     },
@@ -390,14 +390,41 @@ async function main() {
 
   {
     const c = new FakeCluster(workflows);
-    const d = c.get("ff1");
-    await d.create({ param: { func: "fireAndForget", args: [9] } });
-    assert.equal(d.store.getInternal("ff1")!.state, "resolved");
-    const childId = d.store.getInternal("ff1")!.value as string;
-    const claimed = await d.flushOutbox();
-    assert.equal(claimed.length, 1);
-    assert.equal(claimed[0].kind, "create");
-    assert.equal(c.dos.get(childId)!.store.getInternal(childId)!.value, 18);
+    const d = c.get("implicit");
+    await d.create({ param: { func: "implicitJoin", args: [9] } });
+    assert.equal(d.store.getInternal(d.id)!.state, "pending");
+    assert.equal(d.store.getTask()!.state, "suspended");
+    await c.drainOutboxes();
+    const childId = await uuidv5("implicit:1");
+    assert.equal(d.store.getInternal(d.id)!.value, childId);
+    assert.equal(d.store.getExternal(childId)!.value, 18);
+  }
+
+  {
+    const c = new FakeCluster({
+      *parent(ctx: Context, throws: boolean) {
+        yield* ctx.beginRpc("approval", options({ id: "approval-child" }));
+        if (throws) throw new Error("parent failure");
+        return "parent result";
+      },
+      approval: workflows.approval,
+    });
+    for (const throws of [true, false]) {
+      const d = c.get(String(throws));
+      await d.create({ param: { func: "parent", args: [throws] } });
+    }
+    await c.drainOutboxes();
+    const child = c.get("approval-child");
+    assert.equal(child.store.getInternal(child.id)!.state, "pending");
+    for (const id of ["true", "false"]) assert.equal(c.get(id).store.getTask()!.state, "suspended");
+    await child.settle("approval-child:1", "rejected", "child failure");
+    await c.drainOutboxes();
+    const failed = c.get("true").store.getInternal("true")!;
+    const succeeded = c.get("false").store.getInternal("false")!;
+    assert.equal(failed.state, "rejected");
+    assert.equal(failed.value, "parent failure");
+    assert.equal(succeeded.state, "resolved");
+    assert.equal(succeeded.value, "parent result");
   }
 
   {
