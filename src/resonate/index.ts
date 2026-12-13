@@ -4,7 +4,7 @@ import { DEFAULT_TIMEOUT, executeUntilBlocked, toError, type ExecuteOutcome, typ
 import { Store, type OutboxEntry, type PromiseRecord, type SettledState, type Span, type TaskRecord, type TaskState } from "./store.js";
 
 export { createClusterWorker, type ClusterWorkerOptions } from "./cluster.js";
-export { Context, DEFAULT_TIMEOUT, Future, Options, constant, exponential, linear, never, options, type Effect, type PromiseOptions, type RetryPolicy, type RpcOptions, type RunOptions, type SleepOptions, type Workflow } from "./sdk.js";
+export { CanceledError, Context, DEFAULT_TIMEOUT, TimeoutError, Future, Options, constant, exponential, linear, never, options, type Effect, type PromiseOptions, type RetryPolicy, type RpcOptions, type RunOptions, type Workflow } from "./sdk.js";
 export { type PromiseRecord, type PromiseState, type SettledState, type Span, type SpanKind, type TaskRecord, type TaskState } from "./store.js";
 
 const LEASE_MS = 30_000;
@@ -200,11 +200,19 @@ export abstract class Resonate<Env extends Record<string, any> = Record<string, 
     this.afterSweep(sweep, now, wake);
   }
 
+  private refreshDeadlines(): void {
+    const now = Date.now();
+    const expiry = this.store.expire(now);
+    if (expiry.settled.length) this.afterSweep({ ...expiry, collected: false, taskChanged: expiry.wake }, now, false);
+  }
+
   async trace(): Promise<{ traceId: string; spans: Span[] }> {
+    this.refreshDeadlines();
     return this.store.spans();
   }
 
   async task(): Promise<TaskRecord | null> {
+    this.refreshDeadlines();
     return this.store.getTask() ?? null;
   }
 
@@ -388,6 +396,7 @@ export abstract class Resonate<Env extends Record<string, any> = Record<string, 
     try {
       do {
         this.pendingRun = false;
+        this.refreshDeadlines();
         const root = this.store.getInternal(this.store.origin);
         if (!root || root.state !== "pending") break;
         const wf = this.workflowOf(root);
@@ -403,6 +412,7 @@ export abstract class Resonate<Env extends Record<string, any> = Record<string, 
         this.armAlarm();
         let outcome: ExecuteOutcome;
         const hb = setInterval(() => {
+          this.refreshDeadlines();
           if (this.store.heartbeatTask(Date.now(), LEASE_MS)) this.armAlarm();
         }, Math.floor(LEASE_MS / 2));
         try {
@@ -420,6 +430,7 @@ export abstract class Resonate<Env extends Record<string, any> = Record<string, 
             },
           });
         } catch (e) {
+          this.refreshDeadlines();
           if (this.store.getTask()?.state === "acquired") {
             const task = this.store.releaseTask(Date.now(), toError(e).message);
             this.indexUpsert(root, task);
