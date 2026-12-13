@@ -175,7 +175,7 @@ function* checkTypes(ctx: Context<unknown, { label: (n: number) => Promise<strin
   const double = (_: Context, n: number) => n * 2;
   const a = yield* ctx.beginRun(double, 2, options({ timeout: 100 }));
   const b = yield* ctx.beginRpc("label", 2);
-  const pair: readonly [number, string] = yield* ctx.all([a, b]);
+  const pair: readonly [number, string] = [yield* a, yield* b];
   // @ts-expect-error local arguments must match the function
   ctx.run(double, "2");
   // @ts-expect-error options must not be passed as a plain extra argument
@@ -217,12 +217,14 @@ async function main() {
     *fanout(ctx: Context, xs: number[]) {
       const futures = [];
       for (const x of xs) futures.push(yield* ctx.beginRpc<number>("double", x));
-      return yield* ctx.all(futures);
+      const results = [];
+      for (const f of futures) results.push(yield* f);
+      return results;
     },
 
-    *singleAll(ctx: Context, x: number) {
+    *singleRpc(ctx: Context, x: number) {
       const f = yield* ctx.beginRpc<number>("double", x);
-      return yield* ctx.all([f]);
+      return yield* f;
     },
 
     *implicitJoin(ctx: Context, x: number) {
@@ -279,7 +281,7 @@ async function main() {
         order.push("b:end");
         return 20;
       });
-      const vals = yield* ctx.all([a, b]);
+      const vals = [yield* a, yield* b];
       return { vals, order };
     },
 
@@ -295,7 +297,7 @@ async function main() {
         stepCalls.push("br:fast");
         return "fast-ok";
       });
-      return yield* ctx.all([slow, fast]);
+      return [yield* slow, yield* fast];
     },
 
     *fooStructured(ctx: Context) {
@@ -324,7 +326,9 @@ async function main() {
           }, i),
         );
       }
-      return yield* ctx.all(bars);
+      const results = [];
+      for (const f of bars) results.push(yield* f);
+      return results;
     },
   };
 
@@ -383,9 +387,9 @@ async function main() {
   {
     const c = new FakeCluster(workflows);
     const d = c.get("single1");
-    await d.create({ param: { func: "singleAll", args: [7] } });
+    await d.create({ param: { func: "singleRpc", args: [7] } });
     await c.drainOutboxes();
-    assert.deepEqual(d.store.getInternal("single1")!.value, [14]);
+    assert.equal(d.store.getInternal("single1")!.value, 14);
   }
 
   {
@@ -777,10 +781,10 @@ async function main() {
   {
     const c = new FakeCluster({
       *join(ctx: Context) {
-        const pending = yield* ctx.promise();
+        yield* ctx.promise();
         const signal = yield* ctx.promise(options({ timeout: 10 }));
         try {
-          yield* ctx.all([pending, signal]);
+          yield* signal;
         } catch (e) {
           if (e instanceof TimeoutError) return "timeout";
           if (e instanceof CanceledError) return e.message;
@@ -807,31 +811,31 @@ async function main() {
     const gate = new Promise<void>((resolve) => { release = resolve; });
     const c = new FakeCluster({
       *join(ctx: Context) {
-        const slow = yield* ctx.beginRun(() => gate);
-        const sleeping = yield* ctx.beginRun(function* (sub: Context) {
+        yield* ctx.beginRun(() => gate);
+        yield* ctx.beginRun(function* (sub: Context) {
           yield* sub.sleep(100);
         });
         const failed = yield* ctx.beginRun(async () => { throw new Error("failed"); });
         try {
-          yield* ctx.all([slow, sleeping, failed]);
+          yield* failed;
         } catch (e) {
           caught = true;
           throw e;
         }
       },
     });
-    const d = c.get("fail-fast");
+    const d = c.get("await-failure");
     const result = d.create({ param: { func: "join" } });
     await new Promise((resolve) => setImmediate(resolve));
-    assert.ok(caught, "the join must fail before the slow child finishes");
+    assert.ok(caught, "the awaited failure must reach the generator before the slow child finishes");
     assert.equal(d.store.getInternal(d.id)!.state, "pending");
     release();
     assert.equal((await result).state, "pending");
     assert.equal(d.store.getTask()!.state, "suspended");
-    assert.equal(d.store.getInternal("fail-fast:2.1")!.state, "pending");
+    assert.equal(d.store.getInternal("await-failure:2.1")!.state, "pending");
     c.now += 100;
     await d.alarm();
-    assert.equal(d.store.getInternal("fail-fast:2")!.state, "resolved");
+    assert.equal(d.store.getInternal("await-failure:2")!.state, "resolved");
     assert.equal(d.store.getInternal(d.id)!.state, "rejected");
     assert.equal(d.store.getInternal(d.id)!.value, "failed");
   }
@@ -841,10 +845,10 @@ async function main() {
       approval: workflows.approval,
       *tree(ctx: Context) {
         return yield* ctx.run(function* branch(sub: Context) {
-          const rpc = yield* sub.beginRpc("approval", options({ id: "decision" }));
+          yield* sub.beginRpc("approval", options({ id: "decision" }));
           const failed = yield* sub.beginRun(() => { throw new Error("failed"); });
           try {
-            yield* sub.all([rpc, failed]);
+            yield* failed;
           } catch {
             return "recovered";
           }
@@ -973,7 +977,7 @@ async function main() {
       *tree(ctx: Context) {
         const left = yield* ctx.beginRun(branch);
         const right = yield* ctx.beginRun(branch);
-        return yield* ctx.all([left, right]);
+        return [yield* left, yield* right];
       },
     });
     const root = c.get("tree");
@@ -1040,28 +1044,30 @@ async function main() {
     assert.equal(d.store.getInternal(d.id)!.state, "resolved");
   }
 
-  for (const failure of [false, true]) {
-    let passes = 0;
+  {
+    const seen: string[] = [];
     const c = new FakeCluster({
       *tree(ctx: Context) {
-        passes++;
-        const first = yield* ctx.promise({ timeout: 10, tags: failure ? {} : { "resonate:timer": "true" } });
-        const second = yield* ctx.promise();
-        yield* ctx.beginRun(async () => {
-          await new Promise((resolve) => setImmediate(resolve));
-          c.now += 10;
+        yield* ctx.beginRun(function* (sub: Context) {
+          yield* sub.sleep(10);
+          throw new Error("late");
         });
-        return yield* ctx.all([first, second]);
+        const early = yield* ctx.beginRun(() => { throw new Error("early"); });
+        try {
+          yield* early;
+        } catch (e) {
+          seen.push((e as Error).message);
+          throw e;
+        }
       },
     });
-    const d = c.get("partial");
+    const d = c.get("two-failures");
     await d.create({ param: { func: "tree" } });
-    assert.equal(passes, failure ? 2 : 1, "only a failure can resume a partial join");
-    assert.equal(d.store.getInternal(d.id)!.state, failure ? "rejected" : "pending");
-    if (!failure) {
-      await d.settle("partial:2", "resolved", 42);
-      assert.equal(d.store.getInternal(d.id)!.state, "resolved");
-    }
+    assert.equal(d.store.getInternal(d.id)!.state, "pending");
+    c.now += 10;
+    await d.alarm();
+    assert.deepEqual(seen, ["early", "early"]);
+    assert.equal(d.store.getInternal(d.id)!.value, "early");
   }
 
   {
@@ -1072,12 +1078,12 @@ async function main() {
         yield* ctx.beginRun(function* branch(sub: Context) {
           yield* sub.run(tick);
           events.push("spawn");
-          const slow = yield* sub.beginRun(async () => {
+          yield* sub.beginRun(async () => {
             await tick();
             events.push("finish");
           });
           const failed = yield* sub.beginRun(() => { throw new Error("failed"); });
-          yield* sub.all([slow, failed]);
+          yield* failed;
         });
         events.push("sleep");
         yield* ctx.sleep(10);

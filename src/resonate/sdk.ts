@@ -76,7 +76,7 @@ export type Effect =
   | { kind: "beginRpc"; naturalId: string; explicitId?: string; func: string; args: unknown[]; target: string; timeout: number; tags: Record<string, string> }
   | { kind: "promise"; id: string; timeout: number; tags: Record<string, string> }
   | { kind: "sleep"; id: string; ms: number }
-  | { kind: "await"; futures: Future<any>[] };
+  | { kind: "await"; future: Future };
 
 function extractOpts<T>(rest: unknown[]): [unknown[], Partial<T>] {
   const args = [...rest];
@@ -96,8 +96,7 @@ export class Future<T = unknown> implements Iterable<Effect, T, any> {
   ) {}
 
   *[Symbol.iterator](): Generator<Effect, T, any> {
-    const values = (yield { kind: "await", futures: [this] }) as [T];
-    return values[0];
+    return yield { kind: "await", future: this };
   }
 }
 
@@ -187,12 +186,6 @@ export class Context<Env = unknown, RPC extends RpcRegistry = {}> {
   *rpc<T = unknown>(func: string, ...rest: unknown[]): Generator<Effect, T, any> {
     return yield* (yield* this.beginRpc<T>(func as UntypedName<RPC>, ...rest));
   }
-
-  *all<const T extends readonly Future<any>[]>(
-    futures: T,
-  ): Generator<Effect, { [K in keyof T]: T[K] extends Future<infer V> ? V : never }, any> {
-    return (yield { kind: "await", futures: [...futures] }) as any;
-  }
 }
 
 function isGenerator(v: unknown): v is Generator<Effect, any, any> {
@@ -255,7 +248,7 @@ export async function executeUntilBlocked<Env>(opts: {
     private readonly children = new Map<Future, Execution | null>();
     private active?: Promise<void>;
     private state: Completion | { status: "running" | "retry" }
-      | { status: "waiting"; pending: Future[]; failFast: boolean } = { status: "running" };
+      | { status: "waiting"; pending: Future[] } = { status: "running" };
 
     constructor(readonly id: string, readonly deadline: number) {}
 
@@ -265,9 +258,7 @@ export async function executeUntilBlocked<Env>(opts: {
 
     isBlocked(): boolean {
       if (this.state.status !== "waiting") return this.state.status === "retry";
-      const states = this.state.pending.map((f) => lookup(f)?.state ?? "pending");
-      if (!states.includes("pending")) return false;
-      if (this.state.failFast && states.some((s) => s !== "pending" && s !== "resolved")) return false;
+      if (!this.state.pending.some((f) => (lookup(f)?.state ?? "pending") === "pending")) return false;
       return [...this.children.values()].every((child) => !child || child.result || child.deadline <= checkedAt || child.isBlocked());
     }
 
@@ -302,12 +293,12 @@ export async function executeUntilBlocked<Env>(opts: {
       if (this.children.size) await Promise.all([...this.children.values()].map((child) => child?.active));
       if (!result) return;
       const pending = [...this.children.keys()].filter((f) => lookup(f)?.state === "pending");
-      if (pending.length) return this.wait(pending, false);
+      if (pending.length) return this.wait(pending);
       this.state = result;
     }
 
-    private wait(pending: Future[], failFast: boolean) {
-      this.state = { status: "waiting", pending, failFast };
+    private wait(pending: Future[]) {
+      this.state = { status: "waiting", pending };
       const t = now();
       for (const f of pending) {
         if (f.scope === "external" && f.address) store.awaitExternal(f.id, f.address, selfAddress, t);
@@ -317,7 +308,7 @@ export async function executeUntilBlocked<Env>(opts: {
     }
 
     private perform(eff: Effect) {
-      if (eff.kind === "await") return this.join(eff.futures);
+      if (eff.kind === "await") return this.join(eff.future);
       const ms = eff.kind === "sleep" ? eff.ms : eff.timeout;
       if (!Number.isFinite(ms)) {
         const name = eff.kind === "sleep" ? "Sleep duration" : "Timeout";
@@ -330,7 +321,7 @@ export async function executeUntilBlocked<Env>(opts: {
       const timeoutAt = eff.kind === "beginRun" ? Math.min(this.deadline, deadline) : deadline;
       const { promise } = store.createPromiseInternal(eff.id, undefined, tags, timeoutAt, t);
       const future = new Future(eff.id, "internal");
-      if (eff.kind === "sleep") return promise.state === "pending" ? this.wait([future], false) : unwrapSettled(promise);
+      if (eff.kind === "sleep") return promise.state === "pending" ? this.wait([future]) : unwrapSettled(promise);
       if (eff.kind === "beginRun" && promise.state === "pending") {
         const child = new Execution(eff.id, promise.timeoutAt);
         this.children.set(future, child);
@@ -381,38 +372,12 @@ export async function executeUntilBlocked<Env>(opts: {
       }
     }
 
-    private async waitForLocal(futures: Future[]) {
-      if (futures.length === 1) return this.children.get(futures[0])?.active;
-      if (!futures.some((f) => this.children.get(f)?.active)) return;
-      const failed = Symbol();
-      try {
-        await Promise.all(futures.map(async (f) => {
-          await this.children.get(f)?.active;
-          const p = lookup(f);
-          if (p && p.state !== "pending" && p.state !== "resolved") throw failed;
-        }));
-      } catch (e) {
-        if (e !== failed) throw e;
-      }
-    }
-
-    private async join(futures: Future[]) {
-      await this.waitForLocal(futures);
+    private async join(future: Future) {
+      await this.children.get(future)?.active;
       if (this.expired()) return;
-      const pending: Future[] = [];
-      const values: unknown[] = [];
-      let failure: Error | undefined;
-      for (const f of futures) {
-        const p = lookup(f);
-        if (!p || p.state === "pending") pending.push(f);
-        else {
-          const result = unwrapSettled(p);
-          if (result.ok) values.push(result.value);
-          else failure ??= result.error;
-        }
-      }
-      if (!failure && pending.length) return this.wait(pending, true);
-      return failure ? { ok: false as const, error: failure } : { ok: true as const, value: values };
+      const promise = lookup(future);
+      if (!promise || promise.state === "pending") return this.wait([future]);
+      return unwrapSettled(promise);
     }
   }
 
