@@ -184,6 +184,12 @@ function* checkTypes(ctx: Context<unknown, { label: (n: number) => Promise<strin
   ctx.rpc("label", false);
   // @ts-expect-error unknown RPC name
   ctx.beginRpc("missing");
+  // @ts-expect-error only RPCs accept explicit IDs
+  ctx.run(double, 2, options({ id: "1", timeout: 100 }));
+  // @ts-expect-error promise IDs are positional, even with wrapped options
+  ctx.promise(options({ id: "signal", timeout: 100 }));
+  // @ts-expect-error sleep has no ID option
+  ctx.sleep(10, { id: "timer" });
   return pair;
 }
 
@@ -225,13 +231,13 @@ async function main() {
     },
 
     *approval(ctx: Context) {
-      const p = yield* ctx.promise<string>({ id: "approve", timeout: 5000 });
+      const p = yield* ctx.promise<string>({ timeout: 5000 });
       return yield* p;
     },
 
     *earlySettle(ctx: Context) {
       yield* ctx.sleep(500);
-      const p = yield* ctx.promise<string>({ id: "sig" });
+      const p = yield* ctx.promise<string>();
       return yield* p;
     },
 
@@ -431,7 +437,7 @@ async function main() {
     const a = c.get("hitl1");
     await a.create({ param: { func: "approval", args: [] } });
     assert.equal(a.store.getInternal("hitl1")!.state, "pending");
-    await a.settle("hitl1:approve", "resolved", "yes-approved");
+    await a.settle("hitl1:1", "resolved", "yes-approved");
     assert.equal(a.store.getInternal("hitl1")!.state, "resolved");
     assert.equal(a.store.getInternal("hitl1")!.value, "yes-approved");
   }
@@ -450,9 +456,9 @@ async function main() {
     const c = new FakeCluster(workflows);
     const a = c.get("early1");
     await a.create({ param: { func: "earlySettle", args: [] } });
-    await a.create({ id: "early1:sig", tags: { "resonate:external": "true" } });
+    await a.create({ id: "early1:2", tags: { "resonate:external": "true" } });
     const runsBefore = a.runs;
-    await a.settle("early1:sig", "resolved", "pre-settled");
+    await a.settle("early1:2", "resolved", "pre-settled");
     assert.equal(a.runs, runsBefore, "early settle must not spuriously wake workflow");
     c.now += 500;
     await a.alarm();
@@ -676,9 +682,6 @@ async function main() {
         yield* ctx.sleep(5_000);
         return yield* bg;
       },
-      *badDotSeg(ctx: Context) {
-        return yield* ctx.run(() => "x", options({ id: "a.b" }));
-      },
     };
 
     const c = new FakeCluster(unawaitedRetryWorkflows);
@@ -699,10 +702,30 @@ async function main() {
     await d.alarm();
     assert.equal(d.store.getInternal("unawaited-retry")!.state, "resolved");
     assert.equal(d.store.getInternal("unawaited-retry")!.value, "bg-ok");
+  }
 
-    const bad = c.get("bad-seg");
-    await bad.create({ param: { func: "badDotSeg", args: [] } });
-    assert.equal(bad.store.getInternal("bad-seg")!.state, "rejected");
+  {
+    const c = new FakeCluster({
+      ...workflows,
+      *positions(ctx: Context, named: boolean) {
+        const first = yield* ctx.beginRun(() => 10);
+        const child = yield* ctx.beginRpc<number>("double", 5, options(named ? { id: "shared" } : {}));
+        yield* child;
+        yield* ctx.sleep(1);
+        const signal = yield* ctx.promise();
+        return [first.id, child.id, signal.id];
+      },
+    });
+    for (const named of [true, false]) {
+      const id = named ? "named" : "automatic";
+      const d = c.get(id);
+      await d.create({ param: { func: "positions", args: [named] } });
+      await c.drainOutboxes();
+      assert.equal(d.store.getInternal(`${id}:3`)!.tags["resonate:timer"], "true");
+      c.now++;
+      await d.alarm();
+      assert.deepEqual(d.store.getInternal(id)!.value, [`${id}:1`, named ? "shared" : await uuidv5(`${id}:2`), `${id}:4`]);
+    }
   }
 
   {
@@ -727,8 +750,8 @@ async function main() {
   {
     const c = new FakeCluster({
       *join(ctx: Context) {
-        const pending = yield* ctx.promise(options({ id: "pending" }));
-        const signal = yield* ctx.promise(options({ id: "signal", timeout: 10 }));
+        const pending = yield* ctx.promise();
+        const signal = yield* ctx.promise(options({ timeout: 10 }));
         try {
           yield* ctx.all([pending, signal]);
         } catch (e) {
@@ -740,10 +763,10 @@ async function main() {
     });
     const d = c.get("cancel");
     await d.create({ param: { func: "join" } });
-    await d.settle("cancel:signal", "rejected_canceled", "stopped");
+    await d.settle("cancel:2", "rejected_canceled", "stopped");
     assert.equal(d.store.getInternal("cancel")!.state, "resolved");
     assert.equal(d.store.getInternal("cancel")!.value, "stopped");
-    assert.equal(d.store.getInternal("cancel:pending")!.state, "pending");
+    assert.equal(d.store.getInternal("cancel:1")!.state, "pending");
     const t = c.get("timeout");
     await t.create({ param: { func: "join" } });
     c.now += 10;
@@ -758,7 +781,7 @@ async function main() {
       *join(ctx: Context) {
         const slow = yield* ctx.beginRun(() => gate);
         const sleeping = yield* ctx.beginRun(function* (sub: Context) {
-          yield* sub.sleep(100, options({ id: "timer" }));
+          yield* sub.sleep(100);
         });
         const failed = yield* ctx.beginRun(async () => { throw new Error("failed"); });
         return yield* ctx.all([slow, sleeping, failed]);
@@ -769,7 +792,7 @@ async function main() {
     await new Promise((resolve) => setImmediate(resolve));
     release();
     assert.equal(d.store.getInternal("fail-fast")!.state, "rejected");
-    assert.equal(d.store.getInternal("fail-fast:2.timer")!.state, "pending");
+    assert.equal(d.store.getInternal("fail-fast:2.1")!.state, "pending");
     assert.equal((await result).value, "failed");
   }
 

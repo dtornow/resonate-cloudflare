@@ -44,24 +44,21 @@ export function exponential(opts: { delay?: number; factor?: number; maxDelay?: 
 }
 
 export interface RunOptions {
-  id?: string;
+  id?: never;
   timeout?: number;
   retryPolicy?: RetryPolicy;
   onExhausted?: "reject" | "halt";
 }
 
-export interface RpcOptions extends PromiseOptions {
+export interface RpcOptions extends Omit<PromiseOptions, "id"> {
+  id?: string;
   target?: string;
 }
 
 export interface PromiseOptions {
-  id?: string;
+  id?: never;
   timeout?: number;
   tags?: Record<string, string>;
-}
-
-export interface SleepOptions {
-  id?: string;
 }
 
 export class Options<T = RunOptions | RpcOptions> {
@@ -122,11 +119,8 @@ export class Context<Env = unknown, RPC extends RpcRegistry = {}> {
     private service: string,
   ) {}
 
-  private nextId(explicit?: string): string {
-    if (explicit !== undefined && (explicit.length === 0 || explicit.includes(".") || explicit.includes(":"))) {
-      throw new Error(`Invalid promise ID segment: ${explicit}`);
-    }
-    const id = explicit !== undefined ? joinId(this.id, explicit) : joinId(this.id, String(++this.seq));
+  private nextId(): string {
+    const id = joinId(this.id, String(++this.seq));
     if (!isValidId(id)) throw new Error(`Invalid promise ID: ${id}`);
     return id;
   }
@@ -138,7 +132,7 @@ export class Context<Env = unknown, RPC extends RpcRegistry = {}> {
     const [args, opts] = extractOpts<RunOptions>(rest);
     return (yield {
       kind: "beginRun",
-      id: this.nextId(opts.id),
+      id: this.nextId(),
       fn,
       args,
       timeout: opts.timeout ?? DEFAULT_TIMEOUT,
@@ -154,16 +148,15 @@ export class Context<Env = unknown, RPC extends RpcRegistry = {}> {
     return yield* (yield* this.beginRun<T, A>(fn, ...rest));
   }
 
-  *sleep(ms: number, opts?: SleepOptions | Options<SleepOptions>): Generator<Effect, void, any> {
-    if (opts instanceof Options) opts = opts.opts;
-    yield { kind: "sleep", id: this.nextId(opts?.id), ms };
+  *sleep(ms: number): Generator<Effect, void, any> {
+    yield { kind: "sleep", id: this.nextId(), ms };
   }
 
   *promise<T = unknown>(opts?: PromiseOptions | Options<PromiseOptions>): Generator<Effect, Future<T>, any> {
     if (opts instanceof Options) opts = opts.opts;
     return (yield {
       kind: "promise",
-      id: this.nextId(opts?.id),
+      id: this.nextId(),
       timeout: opts?.timeout ?? DEFAULT_TIMEOUT,
       tags: { ...(opts?.tags ?? {}), "resonate:external": "true" },
     }) as Future<T>;

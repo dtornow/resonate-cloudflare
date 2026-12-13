@@ -80,7 +80,7 @@ export class AppService extends Resonate<Env> {
     },
 
     *approval(ctx: Context<Env>) {
-      const p = yield* ctx.promise<string>({ id: "approve", timeout: 300_000 });
+      const p = yield* ctx.promise<string>({ timeout: 300_000 });
       const decision = yield* p;
       return `approved:${decision}`;
     },
