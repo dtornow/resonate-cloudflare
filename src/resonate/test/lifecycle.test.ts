@@ -954,6 +954,58 @@ async function main() {
     assert.equal(root.store.getInternal(root.id)!.state, "resolved");
   }
 
+  {
+    let passes = 0;
+    const c = new FakeCluster({
+      *tree(ctx: Context) {
+        passes++;
+        yield* ctx.beginRun(function* branch(sub: Context) {
+          return yield* sub.run(function* grandchild(leaf: Context) {
+            yield* leaf.sleep(10);
+            return "awake";
+          });
+        });
+        yield* ctx.beginRun(async () => {
+          await new Promise((resolve) => setImmediate(resolve));
+          c.now += 10;
+        });
+        yield* ctx.sleep(100);
+      },
+    });
+    const d = c.get("nested");
+    await d.create({ param: { func: "tree" } });
+    assert.equal(passes, 2);
+    assert.equal(d.store.getInternal("nested:1")!.value, "awake");
+    assert.equal(d.store.getTask()!.state, "suspended");
+    c.now += 90;
+    await d.alarm();
+    assert.equal(d.store.getInternal(d.id)!.state, "resolved");
+  }
+
+  for (const failure of [false, true]) {
+    let passes = 0;
+    const c = new FakeCluster({
+      *tree(ctx: Context) {
+        passes++;
+        const first = yield* ctx.promise({ timeout: 10, tags: failure ? {} : { "resonate:timer": "true" } });
+        const second = yield* ctx.promise();
+        yield* ctx.beginRun(async () => {
+          await new Promise((resolve) => setImmediate(resolve));
+          c.now += 10;
+        });
+        return yield* ctx.all([first, second]);
+      },
+    });
+    const d = c.get("partial");
+    await d.create({ param: { func: "tree" } });
+    assert.equal(passes, failure ? 2 : 1, "only a failure can resume a partial join");
+    assert.equal(d.store.getInternal(d.id)!.state, failure ? "rejected" : "pending");
+    if (!failure) {
+      await d.settle("partial:2", "resolved", 42);
+      assert.equal(d.store.getInternal(d.id)!.state, "resolved");
+    }
+  }
+
   console.log("ok: all deterministic lifecycle tests passed");
 }
 
