@@ -1,4 +1,4 @@
-import { isValidId, isValidRootId, joinId, uuidv5 } from "./id.js";
+import { isValidId, isValidRootId, joinId, parentOf, uuidv5 } from "./id.js";
 import type { PromiseRecord, Store } from "./store.js";
 
 export const DEFAULT_TIMEOUT = 86_400_000;
@@ -44,27 +44,21 @@ export function exponential(opts: { delay?: number; factor?: number; maxDelay?: 
 }
 
 export interface RunOptions {
-  id?: string;
+  id?: never;
   timeout?: number;
   retryPolicy?: RetryPolicy;
   onExhausted?: "reject" | "halt";
 }
 
-export interface RpcOptions {
+export interface RpcOptions extends Omit<PromiseOptions, "id"> {
   id?: string;
   target?: string;
-  timeout?: number;
-  tags?: Record<string, string>;
 }
 
 export interface PromiseOptions {
-  id?: string;
+  id?: never;
   timeout?: number;
   tags?: Record<string, string>;
-}
-
-export interface SleepOptions {
-  id?: string;
 }
 
 export class Options<T = RunOptions | RpcOptions> {
@@ -82,7 +76,7 @@ export type Effect =
   | { kind: "beginRpc"; naturalId: string; explicitId?: string; func: string; args: unknown[]; target: string; timeout: number; tags: Record<string, string> }
   | { kind: "promise"; id: string; timeout: number; tags: Record<string, string> }
   | { kind: "sleep"; id: string; ms: number }
-  | { kind: "await"; futures: Future<any>[] };
+  | { kind: "await"; future: Future };
 
 function extractOpts<T>(rest: unknown[]): [unknown[], Partial<T>] {
   const args = [...rest];
@@ -102,8 +96,7 @@ export class Future<T = unknown> implements Iterable<Effect, T, any> {
   ) {}
 
   *[Symbol.iterator](): Generator<Effect, T, any> {
-    const values = (yield { kind: "await", futures: [this] }) as [T];
-    return values[0];
+    return yield { kind: "await", future: this };
   }
 }
 
@@ -112,7 +105,11 @@ export type Workflow<Env = unknown, Args extends unknown[] = any[], R = any> = (
   ...args: Args
 ) => Generator<Effect, R, any> | Promise<R> | R;
 
-export class Context<Env = unknown> {
+type WithOptions<A extends unknown[], O> = A | [...A, Options<O>];
+type RpcRegistry = Record<string, (...args: any[]) => unknown>;
+type UntypedName<R> = keyof R extends never ? string : never;
+
+export class Context<Env = unknown, RPC extends RpcRegistry = {}> {
   private seq = 0;
 
   constructor(
@@ -121,23 +118,20 @@ export class Context<Env = unknown> {
     private service: string,
   ) {}
 
-  private nextId(explicit?: string): string {
-    if (explicit !== undefined && (explicit.length === 0 || explicit.includes(".") || explicit.includes(":"))) {
-      throw new Error(`Invalid promise ID segment: ${explicit}`);
-    }
-    const id = explicit !== undefined ? joinId(this.id, explicit) : joinId(this.id, String(++this.seq));
+  private nextId(): string {
+    const id = joinId(this.id, String(++this.seq));
     if (!isValidId(id)) throw new Error(`Invalid promise ID: ${id}`);
     return id;
   }
 
-  *beginRun<T>(
-    fn: (ctx: Context<Env>, ...args: any[]) => Generator<Effect, T, any> | Promise<T> | T,
-    ...rest: unknown[]
+  *beginRun<T, A extends unknown[] = []>(
+    fn: Workflow<Env, A, T>,
+    ...rest: NoInfer<WithOptions<A, RunOptions>>
   ): Generator<Effect, Future<T>, any> {
     const [args, opts] = extractOpts<RunOptions>(rest);
     return (yield {
       kind: "beginRun",
-      id: this.nextId(opts.id),
+      id: this.nextId(),
       fn,
       args,
       timeout: opts.timeout ?? DEFAULT_TIMEOUT,
@@ -146,26 +140,31 @@ export class Context<Env = unknown> {
     }) as Future<T>;
   }
 
-  *run<T>(
-    fn: (ctx: Context<Env>, ...args: any[]) => Generator<Effect, T, any> | Promise<T> | T,
-    ...rest: unknown[]
+  *run<T, A extends unknown[] = []>(
+    fn: Workflow<Env, A, T>,
+    ...rest: NoInfer<WithOptions<A, RunOptions>>
   ): Generator<Effect, T, any> {
-    return yield* (yield* this.beginRun<T>(fn, ...rest));
+    return yield* (yield* this.beginRun<T, A>(fn, ...rest));
   }
 
-  *sleep(ms: number, opts?: SleepOptions): Generator<Effect, void, any> {
-    yield { kind: "sleep", id: this.nextId(opts?.id), ms };
+  *sleep(ms: number): Generator<Effect, void, any> {
+    yield { kind: "sleep", id: this.nextId(), ms };
   }
 
-  *promise<T = unknown>(opts?: PromiseOptions): Generator<Effect, Future<T>, any> {
+  *promise<T = unknown>(opts?: PromiseOptions | Options<PromiseOptions>): Generator<Effect, Future<T>, any> {
+    if (opts instanceof Options) opts = opts.opts;
     return (yield {
       kind: "promise",
-      id: this.nextId(opts?.id),
+      id: this.nextId(),
       timeout: opts?.timeout ?? DEFAULT_TIMEOUT,
       tags: { ...(opts?.tags ?? {}), "resonate:external": "true" },
     }) as Future<T>;
   }
 
+  beginRpc<K extends keyof RPC & string>(
+    func: K, ...rest: WithOptions<Parameters<RPC[K]>, RpcOptions>
+  ): Generator<Effect, Future<Awaited<ReturnType<RPC[K]>>>, any>;
+  beginRpc<T = unknown>(func: UntypedName<RPC>, ...rest: unknown[]): Generator<Effect, Future<T>, any>;
   *beginRpc<T = unknown>(func: string, ...rest: unknown[]): Generator<Effect, Future<T>, any> {
     const [args, opts] = extractOpts<RpcOptions>(rest);
     return (yield {
@@ -180,14 +179,12 @@ export class Context<Env = unknown> {
     }) as Future<T>;
   }
 
+  rpc<K extends keyof RPC & string>(
+    func: K, ...rest: WithOptions<Parameters<RPC[K]>, RpcOptions>
+  ): Generator<Effect, Awaited<ReturnType<RPC[K]>>, any>;
+  rpc<T = unknown>(func: UntypedName<RPC>, ...rest: unknown[]): Generator<Effect, T, any>;
   *rpc<T = unknown>(func: string, ...rest: unknown[]): Generator<Effect, T, any> {
-    return yield* (yield* this.beginRpc<T>(func, ...rest));
-  }
-
-  *all<T extends readonly Future<any>[]>(
-    futures: T,
-  ): Generator<Effect, { [K in keyof T]: T[K] extends Future<infer V> ? V : never }, any> {
-    return (yield { kind: "await", futures: [...futures] }) as any;
+    return yield* (yield* this.beginRpc<T>(func as UntypedName<RPC>, ...rest));
   }
 }
 
@@ -195,14 +192,22 @@ function isGenerator(v: unknown): v is Generator<Effect, any, any> {
   return v !== null && typeof v === "object" && typeof (v as Generator).next === "function" && typeof (v as Generator).throw === "function";
 }
 
+export class TimeoutError extends Error {
+  override name = "TimeoutError";
+}
+
+export class CanceledError extends Error {
+  override name = "CanceledError";
+}
+
 function unwrapSettled(p: PromiseRecord): { ok: true; value: unknown } | { ok: false; error: Error } {
   if (p.state === "resolved") return { ok: true, value: p.value };
   const msg = typeof p.value === "string" ? p.value : p.value !== undefined ? JSON.stringify(p.value) : p.state;
-  return { ok: false, error: new Error(msg) };
+  const Failure = p.state === "rejected_timedout" ? TimeoutError : p.state === "rejected_canceled" ? CanceledError : Error;
+  return { ok: false, error: new Failure(msg) };
 }
 
-type DriveResult =
-  | { status: "blocked" }
+type Completion =
   | { status: "resolved"; value: unknown }
   | { status: "rejected"; error: Error; leaf: boolean };
 
@@ -218,212 +223,196 @@ export async function executeUntilBlocked<Env>(opts: {
 }): Promise<ExecuteOutcome> {
   const { store, now, env, service, workflow, args, onOutbox, onSettled } = opts;
   const selfAddress = `do://${service}/${store.origin}`;
-  const inFlight = new Map<string, Promise<void>>();
-  let woke = false;
-  let haltReason: string | undefined;
-  const traceId = store.getInternal(store.origin)?.tags["resonate:trace"] ?? store.origin;
+  let halt: { id: string; reason: string } | undefined;
+  const root = store.getInternal(store.origin)!;
+  const traceId = root.tags["resonate:trace"] ?? store.origin;
+  let checkedAt = -Infinity;
 
-  async function awaitInFlight(futures: Future<any>[]): Promise<void> {
-    const active = futures.map((f) => inFlight.get(f.id)).filter((p): p is Promise<void> => p !== undefined);
-    if (active.length > 0) await Promise.all(active);
+  async function replay(): Promise<ExecuteOutcome> {
+    while (true) {
+      store.clearCallbacksInternal();
+      const tree = new Execution(root.id, root.timeoutAt);
+      await tree.drive(workflow, args);
+      if (tree.expired()) return { kind: "settled" };
+      if (halt) return { kind: "halted", reason: halt.reason };
+      if (tree.result) {
+        settleInternal(root.id, tree.result);
+        return { kind: "settled" };
+      }
+      if (tree.isBlocked()) return { kind: "blocked" };
+    }
   }
 
-  function settleInternal(id: string, res: Exclude<DriveResult, { status: "blocked" }>) {
-    if (res.status === "resolved") {
+  class Execution {
+    // Local children own subtrees. RPCs are leaves, keyed by handle rather than shared promise ID.
+    private readonly children = new Map<Future, Execution | null>();
+    private active?: Promise<void>;
+    private state: Completion | { status: "running" | "retry" }
+      | { status: "waiting"; pending: Future[] } = { status: "running" };
+
+    constructor(readonly id: string, readonly deadline: number) {}
+
+    get result() {
+      return this.state.status === "resolved" || this.state.status === "rejected" ? this.state : undefined;
+    }
+
+    isBlocked(): boolean {
+      if (this.state.status !== "waiting") return this.state.status === "retry";
+      if (!this.state.pending.some((f) => (lookup(f)?.state ?? "pending") === "pending")) return false;
+      return [...this.children.values()].every((child) => !child || child.result || child.deadline <= checkedAt || child.isBlocked());
+    }
+
+    expired() { return advanceClock() >= Math.min(this.deadline, root.timeoutAt); }
+
+    async drive(fn: Workflow<Env>, args: unknown[]): Promise<void> {
+      if (this.expired()) return;
+      let out: unknown;
+      let step: IteratorResult<Effect, unknown>;
       try {
-        return store.settlePromiseInternal(id, "resolved", res.value, now());
+        out = fn(new Context(this.id, env, service), ...args);
+        if (!isGenerator(out)) return this.close({ status: "resolved", value: await out });
+        step = out.next();
       } catch (e) {
-        return store.settlePromiseInternal(id, "rejected", toError(e).message, now());
+        return this.close({ status: "rejected", error: toError(e), leaf: !isGenerator(out) });
       }
+      while (!step.done) {
+        if (this.expired()) return this.close();
+        const effect = this.perform(step.value);
+        const resume = effect instanceof Promise ? await effect : effect;
+        if (!resume) return this.close();
+        try {
+          step = resume.ok ? out.next(resume.value) : out.throw(resume.error);
+        } catch (e) {
+          return this.close({ status: "rejected", error: toError(e), leaf: false });
+        }
+      }
+      return this.close({ status: "resolved", value: step.value });
     }
-    return store.settlePromiseInternal(id, "rejected", res.error.message, now());
-  }
 
-  async function runChild(
-    id: string,
-    fn: Workflow<Env>,
-    fnArgs: unknown[],
-    retryPolicy: RetryPolicy | undefined,
-    onExhausted: "reject" | "halt",
-  ): Promise<void> {
-    const child = await drive(id, fn, fnArgs);
-    if (child.status === "blocked") return;
-    if (child.status === "rejected" && child.leaf) {
-      const cur = store.getInternal(id);
-      if (!cur || cur.state !== "pending") return;
-      const delay = retryPolicy ? retryPolicy.next((cur.attempts ?? 0) + 1) : null;
-      if (delay !== null && Number.isFinite(delay)) {
-        store.scheduleRetry(id, Math.trunc(now() + Math.max(0, delay)), child.error.message);
-        return;
-      }
-      if (onExhausted === "halt") {
-        store.scheduleRetry(id, null, child.error.message);
-        haltReason ??= child.error.message;
-        return;
-      }
+    private async close(result?: Completion) {
+      if (this.children.size) await Promise.all([...this.children.values()].map((child) => child?.active));
+      if (!result) return;
+      const pending = [...this.children.keys()].filter((f) => lookup(f)?.state === "pending");
+      if (pending.length) return this.wait(pending);
+      this.state = result;
     }
-    const settled = settleInternal(id, child);
-    if (settled.wake) woke = true;
-    if (settled.transitioned && settled.promise) {
-      onSettled?.(settled.promise);
+
+    private wait(pending: Future[]) {
+      this.state = { status: "waiting", pending };
+      const t = now();
+      for (const f of pending) {
+        if (f.scope === "external" && f.address) store.awaitExternal(f.id, f.address, selfAddress, t);
+        else store.registerCallbackInternal(f.id);
+      }
       onOutbox?.();
     }
-  }
 
-  async function drainScope(futures: Future<any>[]): Promise<boolean> {
-    if (futures.length === 0) return false;
-    await awaitInFlight(futures);
-    let blocked = false;
-    for (const f of futures) {
-      const p = store.getInternal(f.id);
-      if (!p || p.state === "pending") {
-        store.registerCallbackInternal(f.id);
-        blocked = true;
+    private perform(eff: Effect) {
+      if (eff.kind === "await") return this.join(eff.future);
+      const ms = eff.kind === "sleep" ? eff.ms : eff.timeout;
+      if (!Number.isFinite(ms)) {
+        const name = eff.kind === "sleep" ? "Sleep duration" : "Timeout";
+        return { ok: false as const, error: new RangeError(`${name} must be a finite number`) };
       }
+      if (eff.kind === "beginRpc") return this.rpc(eff);
+      const t = now();
+      const tags = eff.kind === "promise" ? eff.tags : eff.kind === "sleep" ? { "resonate:timer": "true" } : {};
+      const deadline = Math.trunc(t + Math.max(0, ms));
+      const timeoutAt = eff.kind === "beginRun" ? Math.min(this.deadline, deadline) : deadline;
+      const { promise } = store.createPromiseInternal(eff.id, undefined, tags, timeoutAt, t);
+      const future = new Future(eff.id, "internal");
+      if (eff.kind === "sleep") return promise.state === "pending" ? this.wait([future]) : unwrapSettled(promise);
+      if (eff.kind === "beginRun" && promise.state === "pending") {
+        const child = new Execution(eff.id, promise.timeoutAt);
+        this.children.set(future, child);
+        if (!halt && (promise.nextAttemptAt ?? t) <= t) child.active = child.run(eff);
+        else child.state = { status: "retry" };
+      }
+      return { ok: true as const, value: future };
     }
-    return blocked;
-  }
 
-  async function drive(promiseId: string, fn: Workflow<Env>, fnArgs: unknown[]): Promise<DriveResult> {
-    const ctx = new Context(promiseId, env, service);
-    const scopeRuns: Future<any>[] = [];
-    let out: unknown;
-    try {
-      out = fn(ctx, ...fnArgs);
-    } catch (e) {
-      return { status: "rejected", error: toError(e), leaf: true };
+    private async run(eff: Extract<Effect, { kind: "beginRun" }>) {
+      await this.drive(eff.fn, eff.args);
+      const result = this.result;
+      if (this.expired() || !result) return;
+      if (result.status === "rejected" && result.leaf) {
+        const cur = store.getInternal(this.id);
+        if (cur?.state !== "pending") return;
+        const delay = eff.retryPolicy?.next((cur.attempts ?? 0) + 1) ?? null;
+        if (delay !== null && Number.isFinite(delay)) {
+          this.state = { status: "retry" };
+          return store.scheduleRetry(this.id, Math.trunc(now() + Math.max(0, delay)), result.error.message);
+        }
+        if (eff.onExhausted === "halt") {
+          halt ??= { id: this.id, reason: result.error.message };
+          return store.scheduleRetry(this.id, null, result.error.message);
+        }
+      }
+      settleInternal(this.id, result);
     }
-    if (!isGenerator(out)) {
+
+    private async rpc(eff: Extract<Effect, { kind: "beginRpc" }>) {
+      const id = eff.explicitId ?? (await uuidv5(eff.naturalId));
+      if (this.expired()) return;
+      const target = eff.target.replace(/\/+$/, "");
       try {
-        return { status: "resolved", value: await out };
+        if (!isValidRootId(id)) throw new Error(`Invalid RPC root ID: ${id}`);
+        if (id === root.id && target === `do://${service}`) throw new Error(`Self-RPC is not allowed: ${id}`);
+        const address = `${target}/${id}`;
+        const t = now();
+        store.createPromiseExternal(id, { func: eff.func, args: eff.args },
+          { ...eff.tags, "resonate:target": target, "resonate:trace": traceId },
+          Math.trunc(t + Math.max(0, eff.timeout)), t, address);
+        onOutbox?.();
+        const future = new Future(id, "external", address);
+        this.children.set(future, null);
+        return { ok: true as const, value: future };
       } catch (e) {
-        return { status: "rejected", error: toError(e), leaf: true };
+        return { ok: false as const, error: toError(e) };
       }
     }
 
-    let step: IteratorResult<Effect, unknown>;
-    try {
-      step = out.next();
-    } catch (e) {
-      return { status: "rejected", error: toError(e), leaf: false };
-    }
-
-    while (!step.done) {
-      const eff = step.value;
-      let resume: { ok: true; value: unknown } | { ok: false; error: Error };
-
-      if (eff.kind === "beginRun") {
-        if (!Number.isFinite(eff.timeout)) {
-          resume = { ok: false, error: new RangeError("Timeout must be a finite number") };
-        } else {
-          const t = now();
-          const { promise } = store.createPromiseInternal(eff.id, undefined, {}, Math.trunc(t + Math.max(0, eff.timeout)), t);
-          const backingOff = promise.nextAttemptAt !== undefined && promise.nextAttemptAt > t;
-          if (promise.state === "pending" && !backingOff && haltReason === undefined && !inFlight.has(eff.id)) {
-            const task = runChild(eff.id, eff.fn, eff.args, eff.retryPolicy, eff.onExhausted).finally(() => inFlight.delete(eff.id));
-            inFlight.set(eff.id, task);
-          }
-          const f = new Future(eff.id, "internal");
-          scopeRuns.push(f);
-          resume = { ok: true, value: f };
-        }
-      } else if (eff.kind === "sleep") {
-        if (!Number.isFinite(eff.ms)) {
-          resume = { ok: false, error: new RangeError("Sleep duration must be a finite number") };
-        } else {
-          const t = now();
-          const { promise } = store.createPromiseInternal(eff.id, undefined, { "resonate:timer": "true" }, Math.trunc(t + Math.max(0, eff.ms)), t);
-          if (promise.state === "pending") {
-            store.registerCallbackInternal(eff.id);
-            return { status: "blocked" };
-          }
-          resume = unwrapSettled(promise);
-        }
-      } else if (eff.kind === "promise") {
-        if (!Number.isFinite(eff.timeout)) {
-          resume = { ok: false, error: new RangeError("Timeout must be a finite number") };
-        } else {
-          const t = now();
-          store.createPromiseInternal(eff.id, undefined, eff.tags, Math.trunc(t + Math.max(0, eff.timeout)), t);
-          resume = { ok: true, value: new Future(eff.id, "internal") };
-        }
-      } else if (eff.kind === "beginRpc") {
-        const externalId = eff.explicitId ?? (await uuidv5(eff.naturalId));
-        const target = eff.target.replace(/\/+$/, "");
-        if (!Number.isFinite(eff.timeout)) {
-          resume = { ok: false, error: new RangeError("Timeout must be a finite number") };
-        } else if (!isValidRootId(externalId)) {
-          resume = { ok: false, error: new Error(`Invalid RPC root ID: ${externalId}`) };
-        } else if (externalId === store.origin && target === `do://${service}`) {
-          resume = { ok: false, error: new Error(`Self-RPC is not allowed: ${externalId}`) };
-        } else {
-          const address = `${target}/${externalId}`;
-          const t = now();
-          try {
-            store.createPromiseExternal(
-              externalId,
-              { func: eff.func, args: eff.args },
-              { ...eff.tags, "resonate:target": target, "resonate:trace": traceId },
-              Math.trunc(t + Math.max(0, eff.timeout)),
-              t,
-              address,
-            );
-            onOutbox?.();
-            resume = { ok: true, value: new Future(externalId, "external", address) };
-          } catch (e) {
-            resume = { ok: false, error: toError(e) };
-          }
-        }
-      } else {
-        await awaitInFlight(eff.futures);
-        const pending: Future<any>[] = [];
-        const vals: unknown[] = [];
-        let firstErr: Error | undefined;
-        for (const f of eff.futures) {
-          const p = f.scope === "internal" ? store.getInternal(f.id) : store.getExternal(f.id);
-          if (!p || p.state === "pending") {
-            pending.push(f);
-          } else {
-            const u = unwrapSettled(p);
-            if (u.ok) vals.push(u.value);
-            else if (!firstErr) firstErr = u.error;
-          }
-        }
-        if (pending.length > 0) {
-          const t = now();
-          for (const f of pending) {
-            if (f.scope === "external" && f.address) store.awaitExternal(f.id, f.address, selfAddress, t);
-            else store.registerCallbackInternal(f.id);
-          }
-          onOutbox?.();
-          return { status: "blocked" };
-        }
-        resume = firstErr ? { ok: false, error: firstErr } : { ok: true, value: vals };
+    private async join(future: Future) {
+      await this.children.get(future)?.active;
+      if (this.expired()) return;
+      const promise = lookup(future);
+      if (future.scope === "internal" && promise?.tags["resonate:external"] !== "true") {
+        const owner = parentOf(future.id);
+        if (owner !== this.id) return { ok: false as const, error: new Error(`Only ${owner} can await local execution ${future.id}`) };
       }
-
-      try {
-        step = resume.ok ? out.next(resume.value) : out.throw(resume.error);
-      } catch (e) {
-        if (await drainScope(scopeRuns)) return { status: "blocked" };
-        return { status: "rejected", error: toError(e), leaf: false };
-      }
+      if (!promise || promise.state === "pending") return this.wait([future]);
+      return unwrapSettled(promise);
     }
-
-    if (await drainScope(scopeRuns)) return { status: "blocked" };
-    return { status: "resolved", value: step.value };
   }
 
-  let result: DriveResult;
-  do {
-    woke = false;
-    store.clearCallbacksInternal();
-    result = await drive(store.origin, workflow, args);
-    while (inFlight.size > 0) await Promise.allSettled([...inFlight.values()]);
-  } while (result.status === "blocked" && woke && haltReason === undefined);
-  if (haltReason !== undefined) return { kind: "halted", reason: haltReason };
-  if (result.status === "blocked") return { kind: "blocked" };
-  const settled = settleInternal(store.origin, result);
-  if (settled.transitioned && settled.promise) onSettled?.(settled.promise);
-  onOutbox?.();
-  return { kind: "settled" };
+  function advanceClock() {
+    const t = now();
+    if (t !== checkedAt) {
+      checkedAt = t;
+      const expiry = store.expire(t);
+      for (const p of expiry.settled) {
+        if (p.id === halt?.id) halt = undefined;
+        onSettled?.(p);
+      }
+      if (expiry.settled.length) onOutbox?.();
+    }
+    return t;
+  }
+
+  function lookup(f: Future<any>) {
+    return f.scope === "internal" ? store.getInternal(f.id) : store.getExternal(f.id);
+  }
+
+  function settleInternal(id: string, res: Completion) {
+    let settled;
+    try {
+      settled = store.settlePromiseInternal(id, res.status, res.status === "resolved" ? res.value : res.error.message, now());
+    } catch (e) {
+      settled = store.settlePromiseInternal(id, "rejected", toError(e).message, now());
+    }
+    if (settled.transitioned && settled.promise) onSettled?.(settled.promise);
+    onOutbox?.();
+  }
+
+  return replay();
 }

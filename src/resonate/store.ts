@@ -184,6 +184,10 @@ function toJson(v: unknown): string | null {
   return v === undefined ? null : (JSON.stringify(v) ?? null);
 }
 
+function timeoutState(tags: Record<string, string>): SettledState {
+  return tags["resonate:timer"] === "true" ? "resolved" : "rejected_timedout";
+}
+
 function recordOf(r: PromiseRow): PromiseRecord {
   const rec: PromiseRecord = {
     id: r.id,
@@ -248,8 +252,7 @@ export class Store {
   ): { promise: PromiseRecord; created: boolean } {
     return this.tx(() => {
       const expired = timeoutAt <= now;
-      const isTimer = tags["resonate:timer"] === "true";
-      const state: PromiseState = !expired ? "pending" : isTimer ? "resolved" : "rejected_timedout";
+      const state: PromiseState = expired ? timeoutState(tags) : "pending";
       const row = this.first<PromiseRow>(
         `INSERT OR IGNORE INTO __resonate_v1_promise_internal (id, state, param, value, tags, timeout_at, created_at, settled_at)
          VALUES (?, ?, ?, NULL, ?, ?, ?, ?)
@@ -309,18 +312,20 @@ export class Store {
     now: number,
   ): { promise: PromiseRecord | undefined; transitioned: boolean; wake: boolean } {
     return this.tx(() => {
+      const current = this.getInternal(id);
+      if (current?.state !== "pending") return { promise: current, transitioned: false, wake: false };
+      const expired = current.timeoutAt <= now;
       const row = this.first<PromiseRow>(
         `UPDATE __resonate_v1_promise_internal
          SET state = ?2, value = ?3, settled_at = ?4, next_attempt_at = NULL
          WHERE id = ?1 AND state = 'pending'
          RETURNING *`,
         id,
-        state,
-        toJson(value),
-        now,
+        expired ? timeoutState(current.tags) : state,
+        expired ? null : toJson(value),
+        expired ? current.timeoutAt : now,
       );
-      if (!row) return { promise: this.getInternal(id), transitioned: false, wake: false };
-      const promise = recordOf(row);
+      const promise = recordOf(row!);
       if (id === this.origin) this.fulfillTask();
       this.enqueueCallbacksExternal(promise, now);
       const consumed = this.consumeCallbackInternal(id);
@@ -533,36 +538,28 @@ export class Store {
     this.tx(() => this.sql.exec("UPDATE __resonate_v1_outbox SET state = 2, next_attempt_at = NULL WHERE key = ?", key));
   }
 
-  sweep(now: number, canCollect = true): { settled: PromiseRecord[]; wake: boolean; collected: boolean; taskChanged: boolean } {
+  expire(now: number) {
     return this.tx(() => {
-      const due = this.all<PromiseRow>(
-        `UPDATE __resonate_v1_promise_internal
-         SET state = CASE WHEN json_extract(tags, '$."resonate:timer"') = 'true' THEN 'resolved' ELSE 'rejected_timedout' END,
-             settled_at = timeout_at,
-             next_attempt_at = NULL
-         WHERE state = 'pending' AND timeout_at <= ?
-         RETURNING *`,
+      const due = this.all<{ id: string }>(
+        "SELECT id FROM __resonate_v1_promise_internal WHERE state = 'pending' AND timeout_at <= ?",
         now,
       );
-      let wake = false;
-      let taskChanged = false;
-      const wakeInternal = (id: string) => {
-        if (!this.consumeCallbackInternal(id)) return;
-        if (this.resumeTask(now)) taskChanged = true;
-        if (this.getTask()?.state !== "halted") wake = true;
-      };
       const settled: PromiseRecord[] = [];
-      for (const r of due) {
-        const p = recordOf(r);
-        settled.push(p);
-        if (p.id === this.origin) {
-          this.fulfillTask();
-          taskChanged = true;
-        }
-        this.enqueueCallbacksExternal(p, now);
-        wakeInternal(p.id);
+      let wake = false;
+      for (const { id } of due) {
+        const result = this.settlePromiseInternal(id, "rejected_timedout", undefined, now);
+        settled.push(result.promise!);
+        if (result.wake) wake = true;
       }
+      return { settled, wake };
+    });
+  }
 
+  sweep(now: number, canCollect = true) {
+    return this.tx(() => {
+      const expiry = this.expire(now);
+      let wake = expiry.wake;
+      let taskChanged = wake || expiry.settled.some((p) => p.id === this.origin);
       const dueRetries = this.all<{ id: string }>(
         `UPDATE __resonate_v1_promise_internal
          SET next_attempt_at = NULL
@@ -600,7 +597,7 @@ export class Store {
         }
         collected = true;
       }
-      return { settled, wake, collected, taskChanged };
+      return { settled: expiry.settled, wake, collected, taskChanged };
     });
   }
 

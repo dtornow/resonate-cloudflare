@@ -18,6 +18,11 @@ async function get(id, binding) {
   return { status: res.status, data: await res.json() };
 }
 
+async function approvalId(id) {
+  const trace = await (await fetch(`${BASE}/p/${encodeURIComponent(id)}?trace=1`)).json();
+  return trace.spans.find((s) => s.kind === "promise" && s.state === "pending").spanId;
+}
+
 function waitWs(id, binding) {
   const qs = binding ? `?binding=${encodeURIComponent(binding)}` : "";
   return new Promise((resolve, reject) => {
@@ -63,7 +68,7 @@ async function main() {
     await post("e2e-hitl", { kind: "create", param: { func: "approval", args: [] } });
     const waitPromise = waitWs("e2e-hitl");
     await new Promise((r) => setTimeout(r, 150));
-    const sig = await post("e2e-hitl:approve", { kind: "settle", state: "resolved", value: "yes" });
+    const sig = await post(await approvalId("e2e-hitl"), { kind: "settle", state: "resolved", value: "yes" });
     assert.equal(sig.status, 200);
     assert.equal(sig.data.state, "resolved");
     const settled = await waitPromise;
@@ -170,7 +175,7 @@ async function main() {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ reason: "Paused for inspection" }),
     });
-    await post("e2e-halt-hitl:approve", { kind: "settle", state: "resolved", value: "ship-it" });
+    await post(await approvalId("e2e-halt-hitl"), { kind: "settle", state: "resolved", value: "ship-it" });
     await new Promise((r) => setTimeout(r, 150));
     const stillHalted = await (await fetch(`${BASE}/api/runs/e2e-halt-hitl`)).json();
     assert.equal(stillHalted.promise.state, "pending");

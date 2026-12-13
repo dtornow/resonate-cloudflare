@@ -45,16 +45,14 @@ export class MathService extends Resonate<Env> {
       if (n <= 1) return n;
       const a = yield* ctx.beginRpc<number>("fib", n - 1);
       const b = yield* ctx.beginRpc<number>("fib", n - 2);
-      const [x, y] = yield* ctx.all([a, b]);
-      return x + y;
+      return (yield* a) + (yield* b);
     },
 
     *fibMemo(ctx: Context<Env>, n: number): Generator<any, number, any> {
       if (n <= 1) return n;
       const a = yield* ctx.beginRpc<number>("fibMemo", n - 1, options({ id: `fib-memo-${n - 1}` }));
       const b = yield* ctx.beginRpc<number>("fibMemo", n - 2, options({ id: `fib-memo-${n - 2}` }));
-      const [x, y] = yield* ctx.all([a, b]);
-      return x + y;
+      return (yield* a) + (yield* b);
     },
   };
 }
@@ -76,11 +74,13 @@ export class AppService extends Resonate<Env> {
     *fanout(ctx: Context<Env>, xs: number[]) {
       const handles = [];
       for (const x of xs) handles.push(yield* ctx.beginRpc<number>("slowDouble", x, options({ target: "do://MATH" })));
-      return yield* ctx.all(handles);
+      const results = [];
+      for (const f of handles) results.push(yield* f);
+      return results;
     },
 
     *approval(ctx: Context<Env>) {
-      const p = yield* ctx.promise<string>({ id: "approve", timeout: 300_000 });
+      const p = yield* ctx.promise<string>({ timeout: 300_000 });
       const decision = yield* p;
       return `approved:${decision}`;
     },
@@ -99,7 +99,9 @@ export class AppService extends Resonate<Env> {
           }),
         );
       }
-      return yield* ctx.all(handles);
+      const results = [];
+      for (const f of handles) results.push(yield* f);
+      return results;
     },
 
     *fooBarBaz(ctx: Context<Env>, count: number) {
@@ -125,7 +127,9 @@ export class AppService extends Resonate<Env> {
           }, i),
         );
       }
-      return yield* ctx.all(bars);
+      const results = [];
+      for (const f of bars) results.push(yield* f);
+      return results;
     },
   };
 }
