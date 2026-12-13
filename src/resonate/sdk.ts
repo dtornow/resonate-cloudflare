@@ -233,8 +233,25 @@ export async function executeUntilBlocked<Env>(opts: {
   const selfAddress = `do://${service}/${store.origin}`;
   const inFlight = new Map<string, Promise<void>>();
   let woke = false;
-  let haltReason: string | undefined;
-  const traceId = store.getInternal(store.origin)?.tags["resonate:trace"] ?? store.origin;
+  let halt: { id: string; reason: string } | undefined;
+  const root = store.getInternal(store.origin)!;
+  const traceId = root.tags["resonate:trace"] ?? store.origin;
+  let checkedAt: number | undefined;
+
+  function expired(deadline = root.timeoutAt) {
+    const t = now();
+    if (t !== checkedAt) {
+      checkedAt = t;
+      const expiry = store.expire(t);
+      if (expiry.wake) woke = true;
+      for (const p of expiry.settled) {
+        if (p.id === halt?.id) halt = undefined;
+        onSettled?.(p);
+      }
+      if (expiry.settled.length) onOutbox?.();
+    }
+    return t >= deadline || t >= root.timeoutAt;
+  }
 
   function lookup(f: Future<any>) {
     return f.scope === "internal" ? store.getInternal(f.id) : store.getExternal(f.id);
@@ -242,10 +259,7 @@ export async function executeUntilBlocked<Env>(opts: {
 
   async function waitForJoin(futures: Future<any>[]) {
     if (!inFlight.size) return;
-    if (futures.length === 1) {
-      if (futures[0].scope === "internal") await inFlight.get(futures[0].id);
-      return;
-    }
+    if (futures.length === 1 && futures[0].scope === "internal") return inFlight.get(futures[0].id);
     const failed = Symbol();
     try {
       await Promise.all(futures.map(async (f) => {
@@ -260,19 +274,21 @@ export async function executeUntilBlocked<Env>(opts: {
   }
 
   function settleInternal(id: string, res: Exclude<DriveResult, { status: "blocked" }>) {
-    if (res.status === "resolved") {
-      try {
-        return store.settlePromiseInternal(id, "resolved", res.value, now());
-      } catch (e) {
-        return store.settlePromiseInternal(id, "rejected", toError(e).message, now());
-      }
+    let settled;
+    try {
+      settled = store.settlePromiseInternal(id, res.status, res.status === "resolved" ? res.value : res.error.message, now());
+    } catch (e) {
+      settled = store.settlePromiseInternal(id, "rejected", toError(e).message, now());
     }
-    return store.settlePromiseInternal(id, "rejected", res.error.message, now());
+    if (settled.wake) woke = true;
+    if (settled.transitioned && settled.promise) onSettled?.(settled.promise);
+    onOutbox?.();
   }
 
-  async function runChild({ id, fn, args, retryPolicy, onExhausted }: Extract<Effect, { kind: "beginRun" }>): Promise<void> {
-    const child = await drive(id, fn, args);
-    if (child.status === "blocked") return;
+  async function runChild(eff: Extract<Effect, { kind: "beginRun" }>, deadline: number) {
+    const { id, fn, args, retryPolicy, onExhausted } = eff;
+    const child = await drive(id, fn, args, deadline);
+    if (expired(deadline) || child.status === "blocked") return;
     if (child.status === "rejected" && child.leaf) {
       const cur = store.getInternal(id);
       if (!cur || cur.state !== "pending") return;
@@ -283,51 +299,37 @@ export async function executeUntilBlocked<Env>(opts: {
       }
       if (onExhausted === "halt") {
         store.scheduleRetry(id, null, child.error.message);
-        haltReason ??= child.error.message;
+        halt ??= { id, reason: child.error.message };
         return;
       }
     }
-    const settled = settleInternal(id, child);
-    if (settled.wake) woke = true;
-    if (settled.transitioned && settled.promise) {
-      onSettled?.(settled.promise);
-      onOutbox?.();
-    }
+    settleInternal(id, child);
   }
 
   async function drainScope(futures: Future<any>[]): Promise<boolean> {
-    if (futures.length === 0) return false;
+    if (!futures.length) return false;
     await Promise.all(futures.map((f) => inFlight.get(f.id)));
-    let blocked = false;
-    for (const f of futures) {
-      const p = store.getInternal(f.id);
-      if (!p || p.state === "pending") {
-        store.registerCallbackInternal(f.id);
-        blocked = true;
-      }
-    }
-    return blocked;
+    const pending = futures.filter((f) => store.getInternal(f.id)?.state === "pending");
+    for (const f of pending) store.registerCallbackInternal(f.id);
+    return pending.length > 0;
   }
 
-  async function drive(promiseId: string, fn: Workflow<Env>, fnArgs: unknown[]): Promise<DriveResult> {
+  async function drive(promiseId: string, fn: Workflow<Env>, fnArgs: unknown[], deadline = root.timeoutAt): Promise<DriveResult> {
+    if (expired(deadline)) return { status: "blocked" };
     const ctx = new Context(promiseId, env, service);
     const scopeRuns = new Set<Future<any>>();
     let out: unknown;
+    let step: IteratorResult<Effect, unknown>;
     try {
       out = fn(ctx, ...fnArgs);
       if (!isGenerator(out)) return { status: "resolved", value: await out };
-    } catch (e) {
-      return { status: "rejected", error: toError(e), leaf: true };
-    }
-
-    let step: IteratorResult<Effect, unknown>;
-    try {
       step = out.next();
     } catch (e) {
-      return { status: "rejected", error: toError(e), leaf: false };
+      return { status: "rejected", error: toError(e), leaf: !isGenerator(out) };
     }
 
     while (!step.done) {
+      if (expired(deadline)) return { status: "blocked" };
       const eff = step.value;
       let resume: { ok: true; value: unknown } | { ok: false; error: Error };
 
@@ -340,8 +342,8 @@ export async function executeUntilBlocked<Env>(opts: {
         const f = new Future(eff.id, "internal");
         if (eff.kind === "beginRun") {
           const backingOff = promise.nextAttemptAt !== undefined && promise.nextAttemptAt > t;
-          if (promise.state === "pending" && !backingOff && haltReason === undefined && !inFlight.has(eff.id)) {
-            inFlight.set(eff.id, runChild(eff).finally(() => inFlight.delete(eff.id)));
+          if (promise.state === "pending" && !backingOff && !halt && !inFlight.has(eff.id)) {
+            inFlight.set(eff.id, runChild(eff, promise.timeoutAt).finally(() => inFlight.delete(eff.id)));
           }
           scopeRuns.add(f);
         }
@@ -360,6 +362,7 @@ export async function executeUntilBlocked<Env>(opts: {
         }
       } else if (eff.kind === "beginRpc") {
         const externalId = eff.explicitId ?? (await uuidv5(eff.naturalId));
+        if (expired(deadline)) return { status: "blocked" };
         const target = eff.target.replace(/\/+$/, "");
         if (!isValidRootId(externalId)) {
           resume = { ok: false, error: new Error(`Invalid RPC root ID: ${externalId}`) };
@@ -385,6 +388,7 @@ export async function executeUntilBlocked<Env>(opts: {
         }
       } else {
         await waitForJoin(eff.futures);
+        if (expired(deadline)) return { status: "blocked" };
         const pending: Future<any>[] = [];
         const vals: unknown[] = [];
         let firstErr: Error | undefined;
@@ -431,12 +435,11 @@ export async function executeUntilBlocked<Env>(opts: {
     woke = false;
     store.clearCallbacksInternal();
     result = await drive(store.origin, workflow, args);
-    while (result.status === "blocked" && inFlight.size > 0) await Promise.allSettled([...inFlight.values()]);
-  } while (result.status === "blocked" && woke && haltReason === undefined);
-  if (haltReason !== undefined) return { kind: "halted", reason: haltReason };
+    while (result.status === "blocked" && inFlight.size > 0 && !expired()) await Promise.allSettled([...inFlight.values()]);
+    if (expired()) return { kind: "settled" };
+  } while (result.status === "blocked" && woke && !halt);
+  if (halt) return { kind: "halted", reason: halt.reason };
   if (result.status === "blocked") return { kind: "blocked" };
-  const settled = settleInternal(store.origin, result);
-  if (settled.transitioned && settled.promise) onSettled?.(settled.promise);
-  onOutbox?.();
+  settleInternal(store.origin, result);
   return { kind: "settled" };
 }

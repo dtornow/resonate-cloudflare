@@ -796,6 +796,86 @@ async function main() {
     assert.equal((await result).value, "failed");
   }
 
+  {
+    for (const state of ["resolved", "rejected", "rejected_canceled"] as const) {
+      for (const at of [99, 100, 101]) {
+        const store = new FakeCluster({}).get("deadline").store;
+        store.createPromiseInternal("deadline", { func: "work" }, {}, 100, 0);
+        store.registerCallbackExternal("deadline", "do://RESONATE/parent");
+        const result = store.settlePromiseInternal("deadline", state, "payload", at).promise!;
+        assert.equal(result.state, at < 100 ? state : "rejected_timedout");
+        assert.equal(result.settledAt, Math.min(at, 100));
+        assert.equal(result.value, at < 100 ? "payload" : undefined);
+        assert.equal(store.getTask()!.state, "fulfilled");
+        assert.deepEqual(store.settlePromiseInternal("deadline", "resolved", "late", 200).promise, result);
+        assert.deepEqual(store.sweep(200).settled, []);
+        assert.deepEqual(store.claimOutbox(200).entries.map((e) => e.payload), [{ promise: result }]);
+      }
+    }
+    const store = new FakeCluster({}).get("timer").store;
+    store.createPromiseInternal("timer:1", undefined, { "resonate:timer": "true" }, 100, 0);
+    const timer = store.settlePromiseInternal("timer:1", "rejected_canceled", "late", 110).promise!;
+    assert.equal(timer.state, "resolved");
+    assert.equal(timer.settledAt, 100);
+    assert.equal(timer.value, undefined);
+  }
+
+  {
+    let calls = 0;
+    const c = new FakeCluster({
+      *late(ctx: Context, mode: string) {
+        try {
+          yield* ctx.run(async () => {
+            calls++;
+            c.now += 10;
+            if (mode !== "success") throw new Error("too late");
+            return 42;
+          }, options({ timeout: 10, retryPolicy: mode === "retry" ? constant() : undefined, onExhausted: "halt" }));
+        } catch (e) {
+          if (e instanceof TimeoutError) return "expired";
+          throw e;
+        }
+      },
+      *root(ctx: Context) {
+        yield* ctx.run(() => { c.now += 10; });
+        yield* ctx.run(() => { calls++; });
+      },
+    });
+    for (const mode of ["success", "retry", "halt"]) {
+      const d = c.get(mode);
+      const result = await d.create({ param: { func: "late", args: [mode] } });
+      assert.equal(result.value, "expired");
+      assert.equal(d.store.getInternal(`${d.id}:1`)!.attempts, undefined);
+    }
+    const root = c.get("root");
+    const deadline = c.now + 10;
+    const result = await root.create({ param: { func: "root" }, timeoutAt: deadline });
+    assert.equal(result.state, "rejected_timedout");
+    assert.equal(result.settledAt, deadline);
+    assert.equal(root.store.getTask()!.state, "fulfilled");
+    assert.equal(calls, 3, "expired root must not dispatch another step");
+  }
+
+  {
+    const c = new FakeCluster({
+      *caller(ctx: Context) {
+        return yield* ctx.rpc("double", 5, options({ id: "peer", timeout: 10 }));
+      },
+    });
+    const caller = c.get("caller");
+    await caller.create({ param: { func: "caller" } });
+    const deadline = c.now + 10;
+    const peer = c.get("peer");
+    await peer.create({ timeoutAt: deadline });
+    peer.registerCallback("peer", "do://RESONATE/caller");
+    c.now = deadline - 1;
+    await peer.settle("peer", "resolved", 10);
+    c.now = deadline + 1;
+    await peer.flushOutbox();
+    assert.equal(caller.store.getExternal("peer")!.settledAt, deadline - 1);
+    assert.equal(caller.store.getInternal("caller")!.value, 10);
+  }
+
   console.log("ok: all deterministic lifecycle tests passed");
 }
 

@@ -200,11 +200,19 @@ export abstract class Resonate<Env extends Record<string, any> = Record<string, 
     this.afterSweep(sweep, now, wake);
   }
 
+  private refreshDeadlines(): void {
+    const now = Date.now();
+    const expiry = this.store.expire(now);
+    if (expiry.settled.length) this.afterSweep({ ...expiry, collected: false, taskChanged: expiry.wake }, now, false);
+  }
+
   async trace(): Promise<{ traceId: string; spans: Span[] }> {
+    this.refreshDeadlines();
     return this.store.spans();
   }
 
   async task(): Promise<TaskRecord | null> {
+    this.refreshDeadlines();
     return this.store.getTask() ?? null;
   }
 
@@ -388,6 +396,7 @@ export abstract class Resonate<Env extends Record<string, any> = Record<string, 
     try {
       do {
         this.pendingRun = false;
+        this.refreshDeadlines();
         const root = this.store.getInternal(this.store.origin);
         if (!root || root.state !== "pending") break;
         const wf = this.workflowOf(root);
@@ -403,6 +412,7 @@ export abstract class Resonate<Env extends Record<string, any> = Record<string, 
         this.armAlarm();
         let outcome: ExecuteOutcome;
         const hb = setInterval(() => {
+          this.refreshDeadlines();
           if (this.store.heartbeatTask(Date.now(), LEASE_MS)) this.armAlarm();
         }, Math.floor(LEASE_MS / 2));
         try {
@@ -420,6 +430,7 @@ export abstract class Resonate<Env extends Record<string, any> = Record<string, 
             },
           });
         } catch (e) {
+          this.refreshDeadlines();
           if (this.store.getTask()?.state === "acquired") {
             const task = this.store.releaseTask(Date.now(), toError(e).message);
             this.indexUpsert(root, task);
