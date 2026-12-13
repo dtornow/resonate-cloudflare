@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { isValidId, joinId, parentOf, uuidv5 } from "../id.js";
-import { constant, executeUntilBlocked, exponential, linear, options, type Context, type Workflow } from "../sdk.js";
+import { CanceledError, TimeoutError, constant, executeUntilBlocked, exponential, linear, options, type Context, type Workflow } from "../sdk.js";
 import { Store, type OutboxEntry, type PromiseRecord, type SqlLike } from "../store.js";
 
 function makeSql(): SqlLike {
@@ -169,6 +169,22 @@ class FakeCluster {
       if (!moved) break;
     }
   }
+}
+
+function* checkTypes(ctx: Context<unknown, { label: (n: number) => Promise<string> }>) {
+  const double = (_: Context, n: number) => n * 2;
+  const a = yield* ctx.beginRun(double, 2, options({ timeout: 100 }));
+  const b = yield* ctx.beginRpc("label", 2);
+  const pair: readonly [number, string] = yield* ctx.all([a, b]);
+  // @ts-expect-error local arguments must match the function
+  ctx.run(double, "2");
+  // @ts-expect-error options must not be passed as a plain extra argument
+  ctx.beginRun(double, 2, { timeout: 100 });
+  // @ts-expect-error typed RPC arguments must match the contract
+  ctx.rpc("label", false);
+  // @ts-expect-error unknown RPC name
+  ctx.beginRpc("missing");
+  return pair;
 }
 
 async function main() {
@@ -708,7 +724,56 @@ async function main() {
     assert.equal(exponential({ delay: 100, factor: 2, maxDelay: 60_000, maxRetries: 3 }).next(0), null);
   }
 
-  console.log("ok: all 22 deterministic multi-DO lifecycle, race, task halt, clock skew, ID & retry tests passed");
+  {
+    const c = new FakeCluster({
+      *join(ctx: Context) {
+        const pending = yield* ctx.promise(options({ id: "pending" }));
+        const signal = yield* ctx.promise(options({ id: "signal", timeout: 10 }));
+        try {
+          yield* ctx.all([pending, signal]);
+        } catch (e) {
+          if (e instanceof TimeoutError) return "timeout";
+          if (e instanceof CanceledError) return e.message;
+          throw e;
+        }
+      },
+    });
+    const d = c.get("cancel");
+    await d.create({ param: { func: "join" } });
+    await d.settle("cancel:signal", "rejected_canceled", "stopped");
+    assert.equal(d.store.getInternal("cancel")!.state, "resolved");
+    assert.equal(d.store.getInternal("cancel")!.value, "stopped");
+    assert.equal(d.store.getInternal("cancel:pending")!.state, "pending");
+    const t = c.get("timeout");
+    await t.create({ param: { func: "join" } });
+    c.now += 10;
+    await t.alarm();
+    assert.equal(t.store.getInternal("timeout")!.value, "timeout");
+  }
+
+  {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const c = new FakeCluster({
+      *join(ctx: Context) {
+        const slow = yield* ctx.beginRun(() => gate);
+        const sleeping = yield* ctx.beginRun(function* (sub: Context) {
+          yield* sub.sleep(100, options({ id: "timer" }));
+        });
+        const failed = yield* ctx.beginRun(async () => { throw new Error("failed"); });
+        return yield* ctx.all([slow, sleeping, failed]);
+      },
+    });
+    const d = c.get("fail-fast");
+    const result = d.create({ param: { func: "join" } });
+    await new Promise((resolve) => setImmediate(resolve));
+    release();
+    assert.equal(d.store.getInternal("fail-fast")!.state, "rejected");
+    assert.equal(d.store.getInternal("fail-fast:2.timer")!.state, "pending");
+    assert.equal((await result).value, "failed");
+  }
+
+  console.log("ok: all deterministic lifecycle tests passed");
 }
 
 main().catch((e) => {

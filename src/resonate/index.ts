@@ -4,7 +4,7 @@ import { DEFAULT_TIMEOUT, executeUntilBlocked, toError, type ExecuteOutcome, typ
 import { Store, type OutboxEntry, type PromiseRecord, type SettledState, type Span, type TaskRecord, type TaskState } from "./store.js";
 
 export { createClusterWorker, type ClusterWorkerOptions } from "./cluster.js";
-export { Context, DEFAULT_TIMEOUT, Future, Options, constant, exponential, linear, never, options, type Effect, type PromiseOptions, type RetryPolicy, type RpcOptions, type RunOptions, type SleepOptions, type Workflow } from "./sdk.js";
+export { CanceledError, Context, DEFAULT_TIMEOUT, TimeoutError, Future, Options, constant, exponential, linear, never, options, type Effect, type PromiseOptions, type RetryPolicy, type RpcOptions, type RunOptions, type SleepOptions, type Workflow } from "./sdk.js";
 export { type PromiseRecord, type PromiseState, type SettledState, type Span, type SpanKind, type TaskRecord, type TaskState } from "./store.js";
 
 const LEASE_MS = 30_000;

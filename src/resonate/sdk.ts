@@ -112,7 +112,11 @@ export type Workflow<Env = unknown, Args extends unknown[] = any[], R = any> = (
   ...args: Args
 ) => Generator<Effect, R, any> | Promise<R> | R;
 
-export class Context<Env = unknown> {
+type WithOptions<A extends unknown[], O> = A | [...A, Options<O>];
+type RpcRegistry = Record<string, (...args: any[]) => unknown>;
+type UntypedName<R> = keyof R extends never ? string : never;
+
+export class Context<Env = unknown, RPC extends RpcRegistry = {}> {
   private seq = 0;
 
   constructor(
@@ -130,9 +134,9 @@ export class Context<Env = unknown> {
     return id;
   }
 
-  *beginRun<T>(
-    fn: (ctx: Context<Env>, ...args: any[]) => Generator<Effect, T, any> | Promise<T> | T,
-    ...rest: unknown[]
+  *beginRun<T, A extends unknown[] = []>(
+    fn: Workflow<Env, A, T>,
+    ...rest: NoInfer<WithOptions<A, RunOptions>>
   ): Generator<Effect, Future<T>, any> {
     const [args, opts] = extractOpts<RunOptions>(rest);
     return (yield {
@@ -146,18 +150,20 @@ export class Context<Env = unknown> {
     }) as Future<T>;
   }
 
-  *run<T>(
-    fn: (ctx: Context<Env>, ...args: any[]) => Generator<Effect, T, any> | Promise<T> | T,
-    ...rest: unknown[]
+  *run<T, A extends unknown[] = []>(
+    fn: Workflow<Env, A, T>,
+    ...rest: NoInfer<WithOptions<A, RunOptions>>
   ): Generator<Effect, T, any> {
-    return yield* (yield* this.beginRun<T>(fn, ...rest));
+    return yield* (yield* this.beginRun<T, A>(fn, ...rest));
   }
 
-  *sleep(ms: number, opts?: SleepOptions): Generator<Effect, void, any> {
+  *sleep(ms: number, opts?: SleepOptions | Options<SleepOptions>): Generator<Effect, void, any> {
+    if (opts instanceof Options) opts = opts.opts;
     yield { kind: "sleep", id: this.nextId(opts?.id), ms };
   }
 
-  *promise<T = unknown>(opts?: PromiseOptions): Generator<Effect, Future<T>, any> {
+  *promise<T = unknown>(opts?: PromiseOptions | Options<PromiseOptions>): Generator<Effect, Future<T>, any> {
+    if (opts instanceof Options) opts = opts.opts;
     return (yield {
       kind: "promise",
       id: this.nextId(opts?.id),
@@ -166,6 +172,10 @@ export class Context<Env = unknown> {
     }) as Future<T>;
   }
 
+  beginRpc<K extends keyof RPC & string>(
+    func: K, ...rest: WithOptions<Parameters<RPC[K]>, RpcOptions>
+  ): Generator<Effect, Future<Awaited<ReturnType<RPC[K]>>>, any>;
+  beginRpc<T = unknown>(func: UntypedName<RPC>, ...rest: unknown[]): Generator<Effect, Future<T>, any>;
   *beginRpc<T = unknown>(func: string, ...rest: unknown[]): Generator<Effect, Future<T>, any> {
     const [args, opts] = extractOpts<RpcOptions>(rest);
     return (yield {
@@ -180,11 +190,15 @@ export class Context<Env = unknown> {
     }) as Future<T>;
   }
 
+  rpc<K extends keyof RPC & string>(
+    func: K, ...rest: WithOptions<Parameters<RPC[K]>, RpcOptions>
+  ): Generator<Effect, Awaited<ReturnType<RPC[K]>>, any>;
+  rpc<T = unknown>(func: UntypedName<RPC>, ...rest: unknown[]): Generator<Effect, T, any>;
   *rpc<T = unknown>(func: string, ...rest: unknown[]): Generator<Effect, T, any> {
-    return yield* (yield* this.beginRpc<T>(func, ...rest));
+    return yield* (yield* this.beginRpc<T>(func as UntypedName<RPC>, ...rest));
   }
 
-  *all<T extends readonly Future<any>[]>(
+  *all<const T extends readonly Future<any>[]>(
     futures: T,
   ): Generator<Effect, { [K in keyof T]: T[K] extends Future<infer V> ? V : never }, any> {
     return (yield { kind: "await", futures: [...futures] }) as any;
@@ -195,10 +209,19 @@ function isGenerator(v: unknown): v is Generator<Effect, any, any> {
   return v !== null && typeof v === "object" && typeof (v as Generator).next === "function" && typeof (v as Generator).throw === "function";
 }
 
+export class TimeoutError extends Error {
+  override name = "TimeoutError";
+}
+
+export class CanceledError extends Error {
+  override name = "CanceledError";
+}
+
 function unwrapSettled(p: PromiseRecord): { ok: true; value: unknown } | { ok: false; error: Error } {
   if (p.state === "resolved") return { ok: true, value: p.value };
   const msg = typeof p.value === "string" ? p.value : p.value !== undefined ? JSON.stringify(p.value) : p.state;
-  return { ok: false, error: new Error(msg) };
+  const Failure = p.state === "rejected_timedout" ? TimeoutError : p.state === "rejected_canceled" ? CanceledError : Error;
+  return { ok: false, error: new Failure(msg) };
 }
 
 type DriveResult =
@@ -223,9 +246,27 @@ export async function executeUntilBlocked<Env>(opts: {
   let haltReason: string | undefined;
   const traceId = store.getInternal(store.origin)?.tags["resonate:trace"] ?? store.origin;
 
-  async function awaitInFlight(futures: Future<any>[]): Promise<void> {
-    const active = futures.map((f) => inFlight.get(f.id)).filter((p): p is Promise<void> => p !== undefined);
-    if (active.length > 0) await Promise.all(active);
+  function lookup(f: Future<any>) {
+    return f.scope === "internal" ? store.getInternal(f.id) : store.getExternal(f.id);
+  }
+
+  async function waitForJoin(futures: Future<any>[]) {
+    if (!inFlight.size) return;
+    if (futures.length === 1) {
+      if (futures[0].scope === "internal") await inFlight.get(futures[0].id);
+      return;
+    }
+    const failed = Symbol();
+    try {
+      await Promise.all(futures.map(async (f) => {
+        const active = f.scope === "internal" && inFlight.get(f.id);
+        if (active) await active;
+        const p = lookup(f);
+        if (p && p.state !== "pending" && p.state !== "resolved") throw failed;
+      }));
+    } catch (e) {
+      if (e !== failed) throw e;
+    }
   }
 
   function settleInternal(id: string, res: Exclude<DriveResult, { status: "blocked" }>) {
@@ -272,7 +313,7 @@ export async function executeUntilBlocked<Env>(opts: {
 
   async function drainScope(futures: Future<any>[]): Promise<boolean> {
     if (futures.length === 0) return false;
-    await awaitInFlight(futures);
+    await Promise.all(futures.map((f) => inFlight.get(f.id)));
     let blocked = false;
     for (const f of futures) {
       const p = store.getInternal(f.id);
@@ -286,7 +327,7 @@ export async function executeUntilBlocked<Env>(opts: {
 
   async function drive(promiseId: string, fn: Workflow<Env>, fnArgs: unknown[]): Promise<DriveResult> {
     const ctx = new Context(promiseId, env, service);
-    const scopeRuns: Future<any>[] = [];
+    const scopeRuns = new Set<Future<any>>();
     let out: unknown;
     try {
       out = fn(ctx, ...fnArgs);
@@ -324,7 +365,7 @@ export async function executeUntilBlocked<Env>(opts: {
             inFlight.set(eff.id, task);
           }
           const f = new Future(eff.id, "internal");
-          scopeRuns.push(f);
+          scopeRuns.add(f);
           resume = { ok: true, value: f };
         }
       } else if (eff.kind === "sleep") {
@@ -375,12 +416,12 @@ export async function executeUntilBlocked<Env>(opts: {
           }
         }
       } else {
-        await awaitInFlight(eff.futures);
+        await waitForJoin(eff.futures);
         const pending: Future<any>[] = [];
         const vals: unknown[] = [];
         let firstErr: Error | undefined;
         for (const f of eff.futures) {
-          const p = f.scope === "internal" ? store.getInternal(f.id) : store.getExternal(f.id);
+          const p = lookup(f);
           if (!p || p.state === "pending") {
             pending.push(f);
           } else {
@@ -389,7 +430,10 @@ export async function executeUntilBlocked<Env>(opts: {
             else if (!firstErr) firstErr = u.error;
           }
         }
-        if (pending.length > 0) {
+        if (firstErr) {
+          for (const f of eff.futures) scopeRuns.delete(f);
+          resume = { ok: false, error: firstErr };
+        } else if (pending.length > 0) {
           const t = now();
           for (const f of pending) {
             if (f.scope === "external" && f.address) store.awaitExternal(f.id, f.address, selfAddress, t);
@@ -397,19 +441,20 @@ export async function executeUntilBlocked<Env>(opts: {
           }
           onOutbox?.();
           return { status: "blocked" };
+        } else {
+          resume = { ok: true, value: vals };
         }
-        resume = firstErr ? { ok: false, error: firstErr } : { ok: true, value: vals };
       }
 
       try {
         step = resume.ok ? out.next(resume.value) : out.throw(resume.error);
       } catch (e) {
-        if (await drainScope(scopeRuns)) return { status: "blocked" };
+        if (await drainScope([...scopeRuns])) return { status: "blocked" };
         return { status: "rejected", error: toError(e), leaf: false };
       }
     }
 
-    if (await drainScope(scopeRuns)) return { status: "blocked" };
+    if (await drainScope([...scopeRuns])) return { status: "blocked" };
     return { status: "resolved", value: step.value };
   }
 
@@ -418,7 +463,7 @@ export async function executeUntilBlocked<Env>(opts: {
     woke = false;
     store.clearCallbacksInternal();
     result = await drive(store.origin, workflow, args);
-    while (inFlight.size > 0) await Promise.allSettled([...inFlight.values()]);
+    while (result.status === "blocked" && inFlight.size > 0) await Promise.allSettled([...inFlight.values()]);
   } while (result.status === "blocked" && woke && haltReason === undefined);
   if (haltReason !== undefined) return { kind: "halted", reason: haltReason };
   if (result.status === "blocked") return { kind: "blocked" };
