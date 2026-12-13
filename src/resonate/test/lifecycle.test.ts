@@ -1006,6 +1006,33 @@ async function main() {
     }
   }
 
+  {
+    const events: string[] = [];
+    const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+    const c = new FakeCluster({
+      *tree(ctx: Context) {
+        yield* ctx.beginRun(function* branch(sub: Context) {
+          yield* sub.run(tick);
+          events.push("spawn");
+          const slow = yield* sub.beginRun(async () => {
+            await tick();
+            events.push("finish");
+          });
+          const failed = yield* sub.beginRun(() => { throw new Error("failed"); });
+          yield* sub.all([slow, failed]);
+        });
+        events.push("sleep");
+        yield* ctx.sleep(10);
+      },
+    });
+    const d = c.get("late-child");
+    await d.create({ param: { func: "tree" } });
+    assert.equal(d.store.getTask()!.state, "suspended");
+    assert.equal(d.store.getInternal("late-child:1")!.state, "rejected");
+    assert.deepEqual(events, ["sleep", "spawn", "finish"]);
+    assert.equal(d.store.getInternal("late-child:1.2")!.state, "resolved");
+  }
+
   console.log("ok: all deterministic lifecycle tests passed");
 }
 
