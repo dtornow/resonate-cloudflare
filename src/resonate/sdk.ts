@@ -50,11 +50,8 @@ export interface RunOptions {
   onExhausted?: "reject" | "halt";
 }
 
-export interface RpcOptions {
-  id?: string;
+export interface RpcOptions extends PromiseOptions {
   target?: string;
-  timeout?: number;
-  tags?: Record<string, string>;
 }
 
 export interface PromiseOptions {
@@ -280,14 +277,8 @@ export async function executeUntilBlocked<Env>(opts: {
     return store.settlePromiseInternal(id, "rejected", res.error.message, now());
   }
 
-  async function runChild(
-    id: string,
-    fn: Workflow<Env>,
-    fnArgs: unknown[],
-    retryPolicy: RetryPolicy | undefined,
-    onExhausted: "reject" | "halt",
-  ): Promise<void> {
-    const child = await drive(id, fn, fnArgs);
+  async function runChild({ id, fn, args, retryPolicy, onExhausted }: Extract<Effect, { kind: "beginRun" }>): Promise<void> {
+    const child = await drive(id, fn, args);
     if (child.status === "blocked") return;
     if (child.status === "rejected" && child.leaf) {
       const cur = store.getInternal(id);
@@ -331,15 +322,9 @@ export async function executeUntilBlocked<Env>(opts: {
     let out: unknown;
     try {
       out = fn(ctx, ...fnArgs);
+      if (!isGenerator(out)) return { status: "resolved", value: await out };
     } catch (e) {
       return { status: "rejected", error: toError(e), leaf: true };
-    }
-    if (!isGenerator(out)) {
-      try {
-        return { status: "resolved", value: await out };
-      } catch (e) {
-        return { status: "rejected", error: toError(e), leaf: true };
-      }
     }
 
     let step: IteratorResult<Effect, unknown>;
@@ -353,21 +338,21 @@ export async function executeUntilBlocked<Env>(opts: {
       const eff = step.value;
       let resume: { ok: true; value: unknown } | { ok: false; error: Error };
 
-      if (eff.kind === "beginRun") {
-        if (!Number.isFinite(eff.timeout)) {
-          resume = { ok: false, error: new RangeError("Timeout must be a finite number") };
-        } else {
-          const t = now();
-          const { promise } = store.createPromiseInternal(eff.id, undefined, {}, Math.trunc(t + Math.max(0, eff.timeout)), t);
+      if ("timeout" in eff && !Number.isFinite(eff.timeout)) {
+        resume = { ok: false, error: new RangeError("Timeout must be a finite number") };
+      } else if (eff.kind === "beginRun" || eff.kind === "promise") {
+        const t = now();
+        const tags = eff.kind === "promise" ? eff.tags : {};
+        const { promise } = store.createPromiseInternal(eff.id, undefined, tags, Math.trunc(t + Math.max(0, eff.timeout)), t);
+        const f = new Future(eff.id, "internal");
+        if (eff.kind === "beginRun") {
           const backingOff = promise.nextAttemptAt !== undefined && promise.nextAttemptAt > t;
           if (promise.state === "pending" && !backingOff && haltReason === undefined && !inFlight.has(eff.id)) {
-            const task = runChild(eff.id, eff.fn, eff.args, eff.retryPolicy, eff.onExhausted).finally(() => inFlight.delete(eff.id));
-            inFlight.set(eff.id, task);
+            inFlight.set(eff.id, runChild(eff).finally(() => inFlight.delete(eff.id)));
           }
-          const f = new Future(eff.id, "internal");
           scopeRuns.add(f);
-          resume = { ok: true, value: f };
         }
+        resume = { ok: true, value: f };
       } else if (eff.kind === "sleep") {
         if (!Number.isFinite(eff.ms)) {
           resume = { ok: false, error: new RangeError("Sleep duration must be a finite number") };
@@ -380,20 +365,10 @@ export async function executeUntilBlocked<Env>(opts: {
           }
           resume = unwrapSettled(promise);
         }
-      } else if (eff.kind === "promise") {
-        if (!Number.isFinite(eff.timeout)) {
-          resume = { ok: false, error: new RangeError("Timeout must be a finite number") };
-        } else {
-          const t = now();
-          store.createPromiseInternal(eff.id, undefined, eff.tags, Math.trunc(t + Math.max(0, eff.timeout)), t);
-          resume = { ok: true, value: new Future(eff.id, "internal") };
-        }
       } else if (eff.kind === "beginRpc") {
         const externalId = eff.explicitId ?? (await uuidv5(eff.naturalId));
         const target = eff.target.replace(/\/+$/, "");
-        if (!Number.isFinite(eff.timeout)) {
-          resume = { ok: false, error: new RangeError("Timeout must be a finite number") };
-        } else if (!isValidRootId(externalId)) {
+        if (!isValidRootId(externalId)) {
           resume = { ok: false, error: new Error(`Invalid RPC root ID: ${externalId}`) };
         } else if (externalId === store.origin && target === `do://${service}`) {
           resume = { ok: false, error: new Error(`Self-RPC is not allowed: ${externalId}`) };
