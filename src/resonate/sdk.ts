@@ -240,7 +240,6 @@ export async function executeUntilBlocked<Env>(opts: {
       store.clearCallbacksInternal();
       const tree = new Execution(root.id, root.timeoutAt);
       await tree.drive(workflow, args);
-      if (!tree.result && !tree.expired()) await tree.finishLocalWork();
       if (tree.expired()) return { kind: "settled" };
       if (halt) return { kind: "halted", reason: halt.reason };
       if (tree.result) {
@@ -254,7 +253,6 @@ export async function executeUntilBlocked<Env>(opts: {
   class Execution {
     // Local children own subtrees. RPCs are leaves, keyed by handle rather than shared promise ID.
     private readonly children = new Map<Future, Execution | null>();
-    private readonly joined = new Set<Future>();
     private active?: Promise<void>;
     private state: Completion | { status: "running" | "retry" }
       | { status: "waiting"; pending: Future[]; failFast: boolean } = { status: "running" };
@@ -266,17 +264,11 @@ export async function executeUntilBlocked<Env>(opts: {
     }
 
     isBlocked(): boolean {
-      return !this.result && !this.canProgress();
-    }
-
-    private canProgress(): boolean {
-      if (this.deadline <= checkedAt) return false;
-      if (this.state.status === "running") return true;
-      if (this.state.status !== "waiting") return false;
+      if (this.state.status !== "waiting") return this.state.status === "retry";
       const states = this.state.pending.map((f) => lookup(f)?.state ?? "pending");
-      if (!states.includes("pending")) return true;
-      if (this.state.failFast && states.some((s) => s !== "pending" && s !== "resolved")) return true;
-      return [...this.children.values()].some((child) => child?.canProgress());
+      if (!states.includes("pending")) return false;
+      if (this.state.failFast && states.some((s) => s !== "pending" && s !== "resolved")) return false;
+      return [...this.children.values()].every((child) => !child || child.result || child.deadline <= checkedAt || child.isBlocked());
     }
 
     expired() { return advanceClock() >= Math.min(this.deadline, root.timeoutAt); }
@@ -287,20 +279,16 @@ export async function executeUntilBlocked<Env>(opts: {
       let step: IteratorResult<Effect, unknown>;
       try {
         out = fn(new Context(this.id, env, service), ...args);
-        if (!isGenerator(out)) {
-          this.state = { status: "resolved", value: await out };
-          return;
-        }
+        if (!isGenerator(out)) return this.close({ status: "resolved", value: await out });
         step = out.next();
       } catch (e) {
-        this.state = { status: "rejected", error: toError(e), leaf: !isGenerator(out) };
-        return;
+        return this.close({ status: "rejected", error: toError(e), leaf: !isGenerator(out) });
       }
       while (!step.done) {
-        if (this.expired()) return;
+        if (this.expired()) return this.close();
         const effect = this.perform(step.value);
         const resume = effect instanceof Promise ? await effect : effect;
-        if (!resume) return;
+        if (!resume) return this.close();
         try {
           step = resume.ok ? out.next(resume.value) : out.throw(resume.error);
         } catch (e) {
@@ -310,15 +298,10 @@ export async function executeUntilBlocked<Env>(opts: {
       return this.close({ status: "resolved", value: step.value });
     }
 
-    async finishLocalWork(): Promise<void> {
-      if (this.active) await this.active;
-      await Promise.all([...this.children.values()].map((child) => child?.finishLocalWork()));
-    }
-
-    private async close(result: Completion) {
-      const unjoined = [...this.children.keys()].filter((f) => !this.joined.has(f));
-      if (unjoined.length) await Promise.all(unjoined.map((f) => this.children.get(f)?.active));
-      const pending = unjoined.filter((f) => lookup(f)?.state === "pending");
+    private async close(result?: Completion) {
+      if (this.children.size) await Promise.all([...this.children.values()].map((child) => child?.active));
+      if (!result) return;
+      const pending = [...this.children.keys()].filter((f) => lookup(f)?.state === "pending");
       if (pending.length) return this.wait(pending, false);
       this.state = result;
     }
@@ -343,7 +326,9 @@ export async function executeUntilBlocked<Env>(opts: {
       if (eff.kind === "beginRpc") return this.rpc(eff);
       const t = now();
       const tags = eff.kind === "promise" ? eff.tags : eff.kind === "sleep" ? { "resonate:timer": "true" } : {};
-      const { promise } = store.createPromiseInternal(eff.id, undefined, tags, Math.trunc(t + Math.max(0, ms)), t);
+      const deadline = Math.trunc(t + Math.max(0, ms));
+      const timeoutAt = eff.kind === "beginRun" ? Math.min(this.deadline, deadline) : deadline;
+      const { promise } = store.createPromiseInternal(eff.id, undefined, tags, timeoutAt, t);
       const future = new Future(eff.id, "internal");
       if (eff.kind === "sleep") return promise.state === "pending" ? this.wait([future], false) : unwrapSettled(promise);
       if (eff.kind === "beginRun" && promise.state === "pending") {
@@ -402,8 +387,7 @@ export async function executeUntilBlocked<Env>(opts: {
       const failed = Symbol();
       try {
         await Promise.all(futures.map(async (f) => {
-          const active = this.children.get(f)?.active;
-          if (active) await active;
+          await this.children.get(f)?.active;
           const p = lookup(f);
           if (p && p.state !== "pending" && p.state !== "resolved") throw failed;
         }));
@@ -428,7 +412,6 @@ export async function executeUntilBlocked<Env>(opts: {
         }
       }
       if (!failure && pending.length) return this.wait(pending, true);
-      for (const f of futures) this.joined.add(f);
       return failure ? { ok: false as const, error: failure } : { ok: true as const, value: values };
     }
   }

@@ -803,6 +803,7 @@ async function main() {
 
   {
     let release!: () => void;
+    let caught = false;
     const gate = new Promise<void>((resolve) => { release = resolve; });
     const c = new FakeCluster({
       *join(ctx: Context) {
@@ -811,16 +812,52 @@ async function main() {
           yield* sub.sleep(100);
         });
         const failed = yield* ctx.beginRun(async () => { throw new Error("failed"); });
-        return yield* ctx.all([slow, sleeping, failed]);
+        try {
+          yield* ctx.all([slow, sleeping, failed]);
+        } catch (e) {
+          caught = true;
+          throw e;
+        }
       },
     });
     const d = c.get("fail-fast");
     const result = d.create({ param: { func: "join" } });
     await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(caught, "the join must fail before the slow child finishes");
+    assert.equal(d.store.getInternal(d.id)!.state, "pending");
     release();
-    assert.equal(d.store.getInternal("fail-fast")!.state, "rejected");
+    assert.equal((await result).state, "pending");
+    assert.equal(d.store.getTask()!.state, "suspended");
     assert.equal(d.store.getInternal("fail-fast:2.1")!.state, "pending");
-    assert.equal((await result).value, "failed");
+    c.now += 100;
+    await d.alarm();
+    assert.equal(d.store.getInternal("fail-fast:2")!.state, "resolved");
+    assert.equal(d.store.getInternal(d.id)!.state, "rejected");
+    assert.equal(d.store.getInternal(d.id)!.value, "failed");
+  }
+
+  {
+    const c = new FakeCluster({
+      approval: workflows.approval,
+      *tree(ctx: Context) {
+        return yield* ctx.run(function* branch(sub: Context) {
+          const rpc = yield* sub.beginRpc("approval", options({ id: "decision" }));
+          const failed = yield* sub.beginRun(() => { throw new Error("failed"); });
+          try {
+            yield* sub.all([rpc, failed]);
+          } catch {
+            return "recovered";
+          }
+        });
+      },
+    });
+    const d = c.get("recover");
+    await d.create({ param: { func: "tree" } });
+    await c.drainOutboxes();
+    for (const id of [d.id, "recover:1"]) assert.equal(d.store.getInternal(id)!.state, "pending");
+    await c.get("decision").settle("decision:1", "resolved", "yes");
+    await c.drainOutboxes();
+    for (const id of [d.id, "recover:1"]) assert.equal(d.store.getInternal(id)!.value, "recovered");
   }
 
   {
@@ -845,6 +882,27 @@ async function main() {
     assert.equal(timer.state, "resolved");
     assert.equal(timer.settledAt, 100);
     assert.equal(timer.value, undefined);
+  }
+
+  {
+    const c = new FakeCluster({
+      *tree(ctx: Context) {
+        yield* ctx.beginRun(function* branch(sub: Context) {
+          yield* sub.beginRun(function* grandchild(leaf: Context) {
+            yield* leaf.sleep(100);
+          });
+        }, options({ timeout: 10 }));
+      },
+    });
+    const d = c.get("deadline-tree");
+    await d.create({ param: { func: "tree" } });
+    c.now += 10;
+    await d.alarm();
+    for (const id of ["deadline-tree:1", "deadline-tree:1.1"]) {
+      assert.equal(d.store.getInternal(id)!.state, "rejected_timedout");
+      assert.equal(d.store.getInternal(id)!.settledAt, c.now);
+    }
+    assert.equal(d.store.getInternal(d.id)!.state, "resolved");
   }
 
   {
