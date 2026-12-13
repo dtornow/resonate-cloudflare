@@ -903,6 +903,57 @@ async function main() {
     assert.equal(caller.store.getInternal("caller")!.value, 10);
   }
 
+  {
+    const handles = new Map<string, unknown>();
+    function* branch(ctx: Context) {
+      const remote = yield* ctx.beginRpc<string>("approval", options({ id: "shared-approval" }));
+      handles.set(ctx.id, remote);
+      return ctx.id;
+    }
+    const c = new FakeCluster({
+      approval: workflows.approval,
+      *tree(ctx: Context) {
+        const left = yield* ctx.beginRun(branch);
+        const right = yield* ctx.beginRun(branch);
+        return yield* ctx.all([left, right]);
+      },
+    });
+    const root = c.get("tree");
+    await root.create({ param: { func: "tree" } });
+    await c.drainOutboxes();
+    assert.deepEqual([...handles.keys()], ["tree:1", "tree:2"]);
+    assert.notEqual(handles.get("tree:1"), handles.get("tree:2"));
+    for (const id of ["tree", ...handles.keys()]) assert.equal(root.store.getInternal(id)!.state, "pending");
+    const peer = c.get("shared-approval");
+    assert.equal(peer.runs, 1);
+    await peer.settle("shared-approval:1", "resolved", "yes");
+    await c.drainOutboxes();
+    assert.equal(root.store.getExternal(peer.id)!.value, "yes");
+    assert.deepEqual(root.store.getInternal(root.id)!.value, ["tree:1", "tree:2"]);
+  }
+
+  {
+    let finished = false;
+    const c = new FakeCluster({
+      *tree(ctx: Context) {
+        yield* ctx.run(function* branch(sub: Context) {
+          yield* sub.beginRun(async () => {
+            await new Promise((resolve) => setImmediate(resolve));
+            finished = true;
+          });
+          yield* sub.sleep(10);
+        });
+      },
+    });
+    const root = c.get("drain");
+    await root.create({ param: { func: "tree" } });
+    assert.ok(finished, "a suspended pass must drain local work below a blocked child");
+    assert.equal(root.store.getTask()!.state, "suspended");
+    c.now += 10;
+    await root.alarm();
+    assert.equal(root.store.getInternal(root.id)!.state, "resolved");
+  }
+
   console.log("ok: all deterministic lifecycle tests passed");
 }
 
