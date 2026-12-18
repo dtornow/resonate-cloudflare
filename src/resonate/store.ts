@@ -112,6 +112,9 @@ const PROMISE_CHECKS = `
 `;
 
 export const MIGRATION = `
+CREATE TABLE IF NOT EXISTS __resonate_v1_snapshot (
+  id INTEGER PRIMARY KEY CHECK (id = 1), version TEXT NOT NULL, hash TEXT NOT NULL, image BLOB NOT NULL
+);
 CREATE TABLE IF NOT EXISTS __resonate_v1_promise_internal (
   ${PROMISE_COLS},
   attempts        INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
@@ -231,6 +234,21 @@ export class Store {
 
   static migrate(sql: SqlLike): void {
     sql.exec(MIGRATION);
+  }
+
+  snapshot(version: string) {
+    const row = this.first<{ hash: string; image: ArrayBuffer | Uint8Array }>(
+      "SELECT hash, image FROM __resonate_v1_snapshot WHERE version = ?", version);
+    if (row) return { hash: row.hash, bytes: new Uint8Array(row.image) };
+  }
+
+  saveSnapshot(image: { version: string; hash: string; bytes: Uint8Array } | undefined) {
+    if (!image) return;
+    try {
+      this.sql.exec(`INSERT OR REPLACE INTO __resonate_v1_snapshot
+        SELECT 1, ?, ?, ? WHERE EXISTS (SELECT 1 FROM __resonate_v1_promise_internal WHERE id = ? AND state = 'pending')`,
+        image.version, image.hash, image.bytes, this.origin);
+    } catch { /* Cache writes are optional; the promise journal remains authoritative. */ }
   }
 
   private tx<T>(fn: () => T): T {
@@ -689,6 +707,7 @@ export class Store {
   }
 
   private fulfillTask(): void {
+    this.sql.exec("DELETE FROM __resonate_v1_snapshot");
     this.sql.exec(
       `UPDATE __resonate_v1_task
        SET state = 'fulfilled', retries = 0, retry_timeout_at = NULL, lease_timeout_at = NULL

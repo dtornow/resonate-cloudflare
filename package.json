@@ -4,9 +4,10 @@
   "description": "A Resonate runtime on Cloudflare Durable Objects",
   "type": "module",
   "scripts": {
-    "typecheck": "tsc --noEmit",
-    "build": "tsc -p tsconfig.build.json",
-    "test": "tsx src/resonate/test/lifecycle.test.ts",
+    "prepare": "node bundle-engine.mjs",
+    "typecheck": "node bundle-engine.mjs && tsc --noEmit",
+    "build": "node bundle-engine.mjs && tsc -p tsconfig.build.json",
+    "test": "node bundle-engine.mjs ./src/resonate/test/guest/workflows.ts && tsx src/resonate/test/lifecycle.test.ts",
     "test:e2e": "node src/resonate/test/run-e2e.mjs",
     "check": "npm run typecheck && npm test && npm run build && npm run test:e2e",
     "dev": "wrangler dev -c src/resonate/test/wrangler.e2e.jsonc"
@@ -20,6 +21,7 @@
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261128.1",
     "@types/node": "^22.0.0",
+    "esbuild": "0.28.2",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "wrangler": "^4.173.1"
@@ -28,5 +30,8 @@
     "workerd@1.20261208.1": true,
     "esbuild@0.28.2": true
   },
-  "private": true
+  "private": true,
+  "dependencies": {
+    "quickjs-wasi": "3.10.0"
+  }
 }

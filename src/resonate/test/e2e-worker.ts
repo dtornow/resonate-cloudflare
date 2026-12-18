@@ -1,3 +1,7 @@
+import wasm from "quickjs-wasi/quickjs.wasm";
+import bundle from "../../../generated/workflows.txt";
+import { snapshot } from "./guest/workflows.js";
+import { quickjsBundle, type QuickWorkflow } from "../index.js";
 import { DurableObject } from "cloudflare:workers";
 import { Resonate, createClusterWorker, options, type Context, type ExecuteMsg, type PromiseRecord, type Workflow } from "../index.js";
 
@@ -60,7 +64,12 @@ export class MathService extends Resonate<Env> {
 export class AppService extends Resonate<Env> {
   readonly service = "APP";
 
-  workflows: Record<string, Workflow<Env>> = {
+  workflows: Record<string, Workflow<Env> | QuickWorkflow> = {
+    http: quickjsBundle(wasm, bundle, "http"),
+    warm: quickjsBundle(wasm, bundle, "warm"),
+    native: snapshot,
+    snapshot: quickjsBundle(wasm, bundle, "snapshot"),
+
     *countdown(ctx: Context<Env>, n: number, delayMs: number) {
       const steps: number[] = [];
       for (let i = n; i > 0; i--) {

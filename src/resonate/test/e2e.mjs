@@ -1,3 +1,5 @@
+import { createServer } from "node:http";
+import { once } from "node:events";
 import assert from "node:assert/strict";
 
 const BASE = process.env.E2E_BASE_URL ?? "http://127.0.0.1:8788";
@@ -48,6 +50,41 @@ function waitWs(id, binding) {
 }
 
 async function main() {
+  {
+    let requests = 0;
+    const fixture = createServer(async (req, res) => {
+      requests++;
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      res.writeHead(req.method === "POST" && req.url === "/number" ? 200 : 400, { "X-Run": req.headers["x-run"] });
+      res.end(JSON.stringify(Number(body) * 3));
+    });
+    fixture.listen(0, "127.0.0.1");
+    await once(fixture, "listening");
+    try {
+      await post("e2e-http", { kind: "create", param: { func: "http", args: [fixture.address().port] } });
+      const settled = await waitWs("e2e-http");
+      assert.equal(settled.value, 36);
+      assert.equal(requests, 2);
+    } finally {
+      fixture.close();
+    }
+  }
+
+  {
+    await post("e2e-warm", { kind: "create", param: { func: "warm" } });
+    const settled = await waitWs("e2e-warm");
+    assert.deepEqual(settled.value, { warm: true, bytes: 2_000_000 });
+  }
+
+  for (const func of ["native", "snapshot"]) {
+    const id = `e2e-${func}`;
+    await post(id, { kind: "create", param: { func, args: [7] } });
+    const settled = await waitWs(id);
+    assert.equal(settled.state, "resolved");
+    assert.deepEqual(settled.value, { resumed: true, result: 21 });
+  }
+
   {
     const created = await post("e2e-cd", { kind: "create", param: { func: "countdown", args: [2, 150] } });
     assert.equal(created.status, 200);
@@ -141,7 +178,7 @@ async function main() {
     assert.equal(ov.indexed, true);
     assert.deepEqual(ov.bindings, ["APP", "MATH"]);
     assert.deepEqual(ov.catalog.MATH, ["double", "fib", "fibMemo", "slowDouble"]);
-    assert.deepEqual(ov.catalog.APP, ["approval", "countdown", "fanout", "fooBarBaz", "parallelInternal", "rpcOverride"]);
+    assert.deepEqual(ov.catalog.APP, ["approval", "countdown", "fanout", "fooBarBaz", "http", "native", "parallelInternal", "rpcOverride", "snapshot", "warm"]);
     assert.ok(ov.counts.total >= 40);
     const mathOnly = await (await fetch(`${BASE}/api/runs?binding=MATH`)).json();
     assert.ok(mathOnly.runs.length >= 35 && mathOnly.runs.every((r) => r.binding === "MATH"));
@@ -231,7 +268,7 @@ async function main() {
     assert.equal(missing.reg, null);
   }
 
-  console.log("ok: all 11 live multi-group (APP + MATH + plain CallerDo) Durable Objects + Cluster Worker + D1 + task halt e2e tests passed");
+  console.log("ok: all 15 live multi-group (APP + MATH + plain CallerDo) Durable Objects + Cluster Worker + D1 + task halt e2e tests passed");
 }
 
 main().catch((e) => {

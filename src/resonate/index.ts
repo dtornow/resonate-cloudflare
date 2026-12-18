@@ -1,6 +1,8 @@
+import type { QuickWorkflow } from "./quickjs.js";
+export { quickjs, quickjsBundle, type QuickWorkflow } from "./quickjs.js";
 import { DurableObject } from "cloudflare:workers";
 import { MAX_BODY, isValidId, originOf, parseId } from "./id.js";
-import { DEFAULT_TIMEOUT, executeUntilBlocked, toError, type ExecuteOutcome, type Workflow } from "./sdk.js";
+import { DEFAULT_TIMEOUT, createExecution, toError, type ExecuteOutcome, type Workflow } from "./sdk.js";
 import { Store, type OutboxEntry, type PromiseRecord, type SettledState, type Span, type TaskRecord, type TaskState } from "./store.js";
 
 export { createClusterWorker, type ClusterWorkerOptions } from "./cluster.js";
@@ -106,11 +108,12 @@ function validTags(tags: unknown): Record<string, string> | undefined {
 }
 
 export abstract class Resonate<Env extends Record<string, any> = Record<string, any>> extends DurableObject<Env> {
-  abstract readonly workflows: Record<string, Workflow<Env>>;
+  abstract readonly workflows: Record<string, Workflow<Env> | QuickWorkflow>;
   readonly service: string = "RESONATE";
   readonly indexBinding: string = "INDEX";
 
   private _store?: Store;
+  private parked?: ReturnType<typeof createExecution<Env>>;
   private running = false;
   private pendingRun = false;
   private alarmQueue: Promise<void> = Promise.resolve();
@@ -126,6 +129,11 @@ export abstract class Resonate<Env extends Record<string, any> = Record<string, 
       this._store = new Store(this.ctx.storage.sql, this.ctx.id.name!, (fn) => this.ctx.storage.transactionSync(fn));
     }
     return this._store;
+  }
+
+  private discardParked() {
+    this.parked?.dispose();
+    this.parked = undefined;
   }
 
   describe(): { functions: string[] } {
@@ -169,7 +177,10 @@ export abstract class Resonate<Env extends Record<string, any> = Record<string, 
     const res = this.store.settlePromiseInternal(id, req.state, req.value, now);
     if (res.transitioned && res.promise) {
       this.unblockSockets(res.promise);
-      if (res.promise.id === this.store.origin) this.indexUpsert(res.promise);
+      if (res.promise.id === this.store.origin) {
+        this.discardParked();
+        this.indexUpsert(res.promise);
+      }
     }
     this.afterSweep(sweep, now, res.wake, res.transitioned);
     return res.promise ?? null;
@@ -220,7 +231,10 @@ export abstract class Resonate<Env extends Record<string, any> = Record<string, 
     const now = Date.now();
     const sweep = this.store.sweep(now, !this.running);
     const res = this.store.haltTask(reason ?? "Halted by operator");
-    if (res.halted) this.indexRoot(res.task);
+    if (res.halted) {
+      this.discardParked();
+      this.indexRoot(res.task);
+    }
     this.afterSweep(sweep, now, false);
     return res.task ?? null;
   }
@@ -298,7 +312,7 @@ export abstract class Resonate<Env extends Record<string, any> = Record<string, 
     ws.send(JSON.stringify({ error: "read-only wait socket" }));
   }
 
-  private workflowOf(p: PromiseRecord): { fn: Workflow<Env>; args: unknown[] } | undefined {
+  private workflowOf(p: PromiseRecord): { fn: Workflow<Env> | QuickWorkflow; args: unknown[] } | undefined {
     const param = p.param as { func?: unknown; args?: unknown } | undefined;
     if (!param || typeof param.func !== "string") return undefined;
     const fn = this.workflows[param.func];
@@ -312,6 +326,7 @@ export abstract class Resonate<Env extends Record<string, any> = Record<string, 
     extraWake: boolean,
     forceFlush = false,
   ): void {
+    if (sweep.collected || sweep.settled.some(p => p.id === this.store.origin)) this.discardParked();
     for (const p of sweep.settled) {
       this.unblockSockets(p);
       if (p.id === this.store.origin) this.indexUpsert(p);
@@ -415,8 +430,10 @@ export abstract class Resonate<Env extends Record<string, any> = Record<string, 
           this.refreshDeadlines();
           if (this.store.heartbeatTask(Date.now(), LEASE_MS)) this.armAlarm();
         }, Math.floor(LEASE_MS / 2));
+        let execution = this.parked;
+        this.parked = undefined;
         try {
-          outcome = await executeUntilBlocked({
+          execution ??= createExecution({
             store: this.store,
             now: () => Date.now(),
             env: this.env,
@@ -429,6 +446,11 @@ export abstract class Resonate<Env extends Record<string, any> = Record<string, 
               if (p.id === this.store.origin) this.indexUpsert(p);
             },
           });
+          outcome = await execution.executeUntilBlocked();
+          if (outcome.kind === "blocked") {
+            if (!this.pendingRun && typeof wf.fn !== "function") this.store.saveSnapshot(await execution.snapshot());
+            if (this.store.getTask()?.state === "acquired") this.parked = execution;
+          }
         } catch (e) {
           this.refreshDeadlines();
           if (this.store.getTask()?.state === "acquired") {
@@ -439,6 +461,7 @@ export abstract class Resonate<Env extends Record<string, any> = Record<string, 
           continue;
         } finally {
           clearInterval(hb);
+          if (!this.parked) execution?.dispose();
         }
         if (outcome.kind === "halted") {
           if (this.store.getTask()?.state === "acquired") {
