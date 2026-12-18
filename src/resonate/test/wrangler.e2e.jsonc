@@ -1,5 +1,9 @@
 {
   "name": "resonate-refactor-e2e",
+  "build": {
+    "command": "node bundle-engine.mjs ./src/resonate/test/guest/workflows.ts",
+    "watch_dir": ["guest", "../engine.ts", "../id.ts"]
+  },
   "main": "e2e-worker.ts",
   "compatibility_date": "2026-11-01",
   "durable_objects": {

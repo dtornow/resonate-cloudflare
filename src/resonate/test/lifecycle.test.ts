@@ -1,7 +1,9 @@
+import { readFileSync } from "node:fs";
+import { quickjs, quickjsBundle } from "../quickjs.js";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { isValidId, joinId, parentOf, uuidv5 } from "../id.js";
-import { CanceledError, TimeoutError, constant, executeUntilBlocked, exponential, linear, options, type Context, type Future, type Workflow } from "../sdk.js";
+import { CanceledError, TimeoutError, constant, createExecution, executeUntilBlocked, exponential, linear, options, type Context, type Future, type Workflow } from "../sdk.js";
 import { Store, type OutboxEntry, type PromiseRecord, type SqlLike } from "../store.js";
 
 function makeSql(): SqlLike {
@@ -1036,7 +1038,7 @@ async function main() {
     });
     const d = c.get("nested");
     await d.create({ param: { func: "tree" } });
-    assert.equal(passes, 2);
+    assert.equal(passes, 1);
     assert.equal(d.store.getInternal("nested:1")!.value, "awake");
     assert.equal(d.store.getTask()!.state, "suspended");
     c.now += 90;
@@ -1127,6 +1129,460 @@ async function main() {
     await d.create({ param: { func: "signal" } });
     await d.settle("signal:1", "resolved", 42);
     assert.equal(d.store.getInternal(d.id)!.value, 42);
+  }
+
+  // @ts-expect-error Workers require precompiled modules; this test runs in Node.
+  const wasm = new WebAssembly.Module(readFileSync(new URL(import.meta.resolve("quickjs-wasi/quickjs.wasm"))));
+  {
+    const bundle = readFileSync(new URL("../../../generated/workflows.txt", import.meta.url), "utf8");
+    const workflow = quickjsBundle(wasm, bundle, "snapshot");
+    const sql = makeSql();
+    Store.migrate(sql);
+    const store = new Store(sql, "bundled");
+    store.createPromiseInternal("bundled", {}, {}, 1000, 0);
+    const turn = (time: number) => executeUntilBlocked({
+      store, workflow, env: {}, service: "APP", args: [7], now: () => time,
+    });
+    assert.equal((await turn(0)).kind, "blocked");
+    store.createPromiseInternal = () => assert.fail("Restoring the guest should not recreate its child or timer");
+    assert.equal((await turn(151)).kind, "blocked");
+    const rpc = await uuidv5("bundled:2");
+    assert.equal(store.getExternal(rpc)?.tags["resonate:target"], "do://MATH");
+    assert.deepEqual(store.getExternal(rpc)?.param, { func: "double", args: [7] });
+    store.settlePromiseExternal(rpc, "resolved", 14, 152);
+    assert.equal((await turn(152)).kind, "settled");
+    assert.equal((store.getInternal("bundled")?.value as { result: number }).result, 21);
+  }
+
+  for (const mode of ["native", "warm", "restore", "replay"]) {
+    const sql = makeSql();
+    Store.migrate(sql);
+    const store = new Store(sql, "tickets");
+    store.createPromiseInternal("tickets", {}, {}, 1000, 0);
+    function* tickets(ctx: Context) {
+      async function issue(name: string) {
+        return Number(await (await fetch(`https://fixture.test/${name}`, { method: "POST" })).text());
+      }
+      const a = yield* ctx.beginRun(function* (child) {
+        yield* (yield* child.promise());
+        return yield* child.run(() => issue("A"));
+      });
+      const b = yield* ctx.beginRun(function* (child) {
+        yield* child.sleep(1);
+        return yield* child.run(() => issue("B"));
+      });
+      return [yield* a, yield* b];
+    }
+    const workflow = mode === "native" ? tickets : quickjs(wasm, tickets);
+    let time = 0;
+    const open = () => createExecution({ store, workflow, env: {}, args: [], now: () => time, service: "APP" });
+    let execution = open();
+    const original = globalThis.fetch;
+    const calls: string[] = [];
+    globalThis.fetch = async url => new Response(String(calls.push(String(url))));
+    try {
+      assert.equal((await execution.executeUntilBlocked()).kind, "blocked");
+      if (mode === "restore") {
+        const image = await execution.snapshot();
+        assert.ok(image);
+        store.saveSnapshot(image);
+      }
+      if (mode === "restore" || mode === "replay") {
+        execution.dispose();
+        execution = open();
+      }
+      time = 1;
+      store.sweep(time);
+      store.settlePromiseInternal("tickets:1.1", "resolved", true, time);
+      assert.equal((await execution.executeUntilBlocked()).kind, "settled");
+      assert.deepEqual(calls, ["https://fixture.test/A", "https://fixture.test/B"], mode);
+      assert.deepEqual(store.getInternal("tickets")?.value, [1, 2], mode);
+    } finally {
+      execution.dispose();
+      globalThis.fetch = original;
+    }
+  }
+
+  for (const mode of ["native", "restore"]) {
+    const sql = makeSql();
+    Store.migrate(sql);
+    const store = new Store(sql, "retry");
+    store.createPromiseInternal("retry", {}, {}, 1000, 0);
+    function* retry(ctx: Context) {
+      let attempts = 0;
+      return yield* ctx.run(async () => {
+        if (++attempts === 1) throw new Error("retry me");
+        return attempts;
+      }, ctx.options({ retryPolicy: { next: attempt => attempt === 1 ? 10 : null } }));
+    }
+    const workflow = mode === "native" ? retry : quickjs(wasm, retry);
+    let time = 0;
+    const open = () => createExecution({ store, workflow, env: {}, args: [], now: () => time, service: "APP" });
+    let execution = open();
+    assert.equal((await execution.executeUntilBlocked()).kind, "blocked");
+    assert.equal(store.getInternal("retry:1")?.nextAttemptAt, 10);
+    if (mode === "restore") {
+      const image = await execution.snapshot();
+      assert.ok(image);
+      store.saveSnapshot(image);
+      execution.dispose();
+      execution = open();
+    }
+    time = 9;
+    assert.equal((await execution.executeUntilBlocked()).kind, "blocked");
+    time = 10;
+    store.sweep(time);
+    assert.equal((await execution.executeUntilBlocked()).kind, "settled");
+    assert.equal(store.getInternal("retry")?.value, 2);
+    execution.dispose();
+  }
+
+  for (const strategy of ["warm", "restore", "replay"]) {
+    const sql = makeSql();
+    Store.migrate(sql);
+    const store = new Store(sql, "live");
+    store.createPromiseInternal("live", {}, {}, 10000, 0);
+    let time = 0;
+    let loads = 0;
+    const visits: string[] = [];
+    const load = store.snapshot.bind(store);
+    store.snapshot = version => { loads++; return load(version); };
+    const create = store.createPromiseInternal.bind(store);
+    store.createPromiseInternal = (...args) => { visits.push(args[0]); return create(...args); };
+    const workflow = quickjs(wasm, function* (ctx) {
+      const scale = yield* ctx.run(() => 2);
+      const a = yield* ctx.beginRun(function* (child) {
+        const apply = (x: number) => x * scale;
+        return yield* child.run(function* (grandchild) {
+          yield* grandchild.sleep(20);
+          return apply(11);
+        });
+      });
+      const b = yield* ctx.beginRun(function* (child) {
+        yield* child.sleep(10);
+        return scale * 10;
+      });
+      return (yield* a) + (yield* b);
+    });
+    const open = () => createExecution({ store, now: () => time, env: {}, service: "APP", workflow, args: [] });
+    let execution = open();
+    assert.throws(() => execution.snapshot(), /blocked/);
+    const first = execution.executeUntilBlocked();
+    await assert.rejects(execution.executeUntilBlocked(), /running/);
+    assert.equal((await first).kind, "blocked");
+    const image = await execution.snapshot();
+    assert.ok(image);
+    assert.deepEqual(sql.exec("SELECT 1 FROM __resonate_v1_snapshot").toArray(), []);
+    if (strategy === "restore") store.saveSnapshot(image);
+    visits.length = 0;
+    for (time of [0, 11, 21]) {
+      if (strategy !== "warm") {
+        execution.dispose();
+        execution = open();
+      }
+      assert.equal((await execution.executeUntilBlocked()).kind, time < 21 ? "blocked" : "settled");
+      if (time === 11) {
+        assert.equal(store.getInternal("live:3")?.value, 20);
+        assert.equal(store.getInternal("live:2")?.state, "pending");
+      }
+    }
+    assert.equal(store.getInternal("live")?.value, 42);
+    assert.equal(loads, strategy === "warm" ? 1 : 4);
+    if (strategy !== "replay") assert.deepEqual(visits, []);
+    if (strategy === "replay") assert.ok(visits.includes("live:1"));
+    assert.throws(() => execution.snapshot(), /blocked/);
+    await assert.rejects(execution.executeUntilBlocked(), /finished/);
+    execution.dispose();
+    execution.dispose();
+    await assert.rejects(execution.executeUntilBlocked(), /disposed/);
+  }
+
+  {
+    const sql = makeSql();
+    Store.migrate(sql);
+    const store = new Store(sql, "joins");
+    store.createPromiseInternal("joins", {}, {}, 10000, 0);
+    let time = 0;
+    const workflow = quickjs(wasm, function* (ctx) {
+      const signal = yield* ctx.promise<number>();
+      const rpc = yield* ctx.beginRpc<number>("price", ctx.options({ id: "remote" }));
+      yield* ctx.beginRun(function* (child) { yield* child.sleep(100); });
+      try {
+        yield* signal;
+      } catch (error) {
+        return (error as Error).message + (yield* rpc);
+      }
+    });
+    const execution = createExecution({ store, workflow, now: () => time, env: {}, service: "APP", args: [] });
+    assert.equal((await execution.executeUntilBlocked()).kind, "blocked");
+    assert.ok(store.settlePromiseInternal("joins:1", "rejected", "price:", ++time).wake);
+    assert.equal((await execution.executeUntilBlocked()).kind, "blocked");
+    assert.ok(store.settlePromiseExternal("remote", "resolved", 42, ++time));
+    assert.equal((await execution.executeUntilBlocked()).kind, "blocked");
+    assert.equal(store.getInternal("joins")?.state, "pending");
+    time = 101;
+    assert.equal((await execution.executeUntilBlocked()).kind, "settled");
+    assert.equal(store.getInternal("joins")?.value, "price:42");
+    execution.dispose();
+  }
+
+  {
+    const sql = makeSql();
+    Store.migrate(sql);
+    const store = new Store(sql, "long");
+    store.createPromiseInternal("long", {}, {}, 10000, 0);
+    let time = 0;
+    const workflow = quickjs(wasm, function* (ctx) {
+      let sum = 0;
+      for (let i = 1; i <= 1000; i++) {
+        sum += yield* ctx.run(function* (child) {
+          yield* child.sleep(1);
+          return i;
+        });
+      }
+      return sum;
+    });
+    const open = () => createExecution({ store, workflow, now: () => time, env: {}, service: "APP", args: [] });
+    let execution = open();
+    for (; time < 1000; time++) {
+      assert.equal((await execution.executeUntilBlocked()).kind, "blocked");
+      if (time === 499 || time === 999) {
+        const snapshot = await execution.snapshot();
+        assert.ok(snapshot, `Snapshot exceeded the image limit at turn ${time + 1}`);
+        store.saveSnapshot(snapshot);
+        if (time === 499) {
+          execution.dispose();
+          execution = open();
+        }
+      }
+    }
+    assert.equal((await execution.executeUntilBlocked()).kind, "settled");
+    assert.equal(store.getInternal("long")?.value, 500500);
+    execution.dispose();
+  }
+
+  for (const reason of ["cancel", "expire"]) {
+    const sql = makeSql();
+    Store.migrate(sql);
+    const store = new Store(sql, reason);
+    store.createPromiseInternal(reason, {}, {}, 10, 0);
+    let time = 0;
+    const workflow = quickjs(wasm, function* (ctx) {
+      yield* ctx.sleep(20);
+      return yield* ctx.run(() => 42);
+    });
+    const execution = createExecution({ store, workflow, now: () => time, env: {}, service: "APP", args: [] });
+    assert.equal((await execution.executeUntilBlocked()).kind, "blocked");
+    const image = execution.snapshot();
+    if (reason === "cancel") store.settlePromiseInternal(reason, "rejected_canceled", undefined, 1);
+    time = 21;
+    assert.equal((await execution.executeUntilBlocked()).kind, "settled");
+    store.saveSnapshot(await image);
+    assert.equal(store.getInternal(reason)?.state, reason === "cancel" ? "rejected_canceled" : "rejected_timedout");
+    assert.equal(store.getInternal(`${reason}:2`), undefined);
+    assert.deepEqual(sql.exec("SELECT 1 FROM __resonate_v1_snapshot").toArray(), []);
+    execution.dispose();
+  }
+
+  for (const mode of ["resume", "replay"]) {
+    const sql = makeSql();
+    Store.migrate(sql);
+    const store = new Store(sql, mode);
+    store.createPromiseInternal(mode, {}, {}, 10000, 0);
+    const workflow = quickjs(wasm, function* (ctx) {
+      const a = yield* ctx.beginRun(async () => {
+        const first = await fetch("https://fixture.test/a");
+        const second = await fetch("https://fixture.test/b");
+        return Number(await first.text()) + Number(await second.text());
+      });
+      const b = yield* ctx.beginRun(function* (child) {
+        yield* child.sleep(10);
+        return 3;
+      });
+      const sum = (yield* a) + (yield* b);
+      return yield* ctx.run(async () => {
+        const response = await fetch("https://fixture.test/c", { method: "POST", body: String(sum) });
+        return response.json();
+      });
+    });
+    const turn = (time: number) => executeUntilBlocked({ store, workflow, args: [], env: {}, service: "APP", now: () => time });
+    const calls: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let started!: () => void;
+    const pending = new Promise<void>(resolve => { started = resolve; });
+    const original = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      calls.push(String(url));
+      if (calls.length === 2) {
+        started();
+        await gate;
+      }
+      return new Response(init?.body ?? (calls.length === 1 ? "19" : "20"));
+    };
+    try {
+      const running = turn(0);
+      await Promise.race([pending, running.then(() => assert.fail("Turn ended before HTTP completed"))]);
+      assert.equal(store.getInternal(`${mode}:2.1`)?.state, "pending");
+      assert.equal(store.getInternal(`${mode}:1`)?.state, "pending");
+      assert.deepEqual(sql.exec("SELECT 1 FROM __resonate_v1_snapshot").toArray(), []);
+      release();
+      assert.equal((await running).kind, "blocked");
+      assert.equal(store.getInternal(`${mode}:1`)?.value, 39);
+      assert.equal(sql.exec("SELECT 1 FROM __resonate_v1_snapshot").toArray().length, 1);
+      if (mode === "replay") sql.exec("DELETE FROM __resonate_v1_snapshot");
+      assert.equal((await turn(11)).kind, "settled");
+      assert.equal(store.getInternal(mode)?.value, 42);
+      assert.deepEqual(calls, ["https://fixture.test/a", "https://fixture.test/b", "https://fixture.test/c"]);
+      assert.equal(store.spans().spans.length, 5); // Root, three local runs and one timer, no HTTP spans.
+    } finally {
+      release();
+      globalThis.fetch = original;
+    }
+  }
+
+  {
+    const sql = makeSql();
+    Store.migrate(sql);
+    const store = new Store(sql, "http-error");
+    store.createPromiseInternal("http-error", {}, {}, 10000, 0);
+    const workflow = quickjs(wasm, function* (ctx) {
+      try {
+        yield* ctx.run(async () => {
+          await fetch("https://fixture.test/fail");
+        });
+      } catch (error) {
+        return (error as Error).message;
+      }
+    });
+    const original = globalThis.fetch;
+    globalThis.fetch = async () => { throw new TypeError("connection lost"); };
+    try {
+      const outcome = await executeUntilBlocked({ store, workflow, args: [], env: {}, service: "APP", now: () => 0 });
+      assert.equal(outcome.kind, "settled");
+      assert.equal(store.getInternal("http-error:1")?.state, "rejected");
+      assert.equal(store.getInternal("http-error")?.state, "resolved");
+      assert.equal(store.getInternal("http-error")?.value, "connection lost");
+    } finally {
+      globalThis.fetch = original;
+    }
+  }
+
+  for (const mode of ["restore", "missing", "corrupt", "incompatible", "cancel"]) {
+    const sql = makeSql();
+    Store.migrate(sql);
+    const store = new Store(sql, mode);
+    store.createPromiseInternal(mode, {}, {}, 10000, 0);
+    const workflow = quickjs(wasm, function* (ctx) {
+      const offset = yield* ctx.run(() => 1);
+      const add = (n: number) => n + offset;
+      const signal = yield* ctx.promise<number>();
+      const value = yield* signal;
+      yield* ctx.sleep(10);
+      return add(value);
+    });
+    const image = () => sql.exec("SELECT length(image) AS size FROM __resonate_v1_snapshot").toArray() as { size: number }[];
+    const turn = (store: Store, time: number) => executeUntilBlocked({
+      store, now: () => time, env: {}, service: "APP", workflow, args: [],
+    });
+    assert.equal((await turn(store, 0)).kind, "blocked");
+    assert.ok(image()[0].size > 65536);
+    if (mode === "cancel") {
+      store.settlePromiseInternal(mode, "rejected_canceled", undefined, 1);
+      assert.deepEqual(image(), []);
+      continue;
+    }
+    if (mode === "corrupt") sql.exec("UPDATE __resonate_v1_snapshot SET image = zeroblob(length(image))");
+    if (mode === "missing") sql.exec("DELETE FROM __resonate_v1_snapshot");
+    if (mode === "incompatible") workflow.source += " ";
+    store.settlePromiseInternal(`${mode}:2`, "resolved", 41, 1);
+    const cold = new Store(sql, mode);
+    const create = cold.createPromiseInternal.bind(cold);
+    const visited: string[] = [];
+    cold.createPromiseInternal = (...args) => {
+      visited.push(args[0]);
+      return create(...args);
+    };
+    assert.equal((await turn(cold, 1)).kind, "blocked");
+    assert.deepEqual(visited, (mode === "restore" ? [3] : [1, 2, 3]).map(i => `${mode}:${i}`));
+    visited.length = 0;
+    assert.equal((await turn(cold, 12)).kind, "settled");
+    assert.deepEqual(visited, []);
+    assert.equal(cold.getInternal(mode)?.value, 42);
+    assert.deepEqual(image(), []);
+  }
+
+  {
+    const sql = makeSql();
+    Store.migrate(sql);
+    new Store(sql, "tree").createPromiseInternal("tree", {}, {}, 10000, 0);
+    const workflow = quickjs(wasm, function* (ctx) {
+      const offset = yield* ctx.run(async () => 2);
+      const scale = (x: number) => x * offset;
+      const a = yield* ctx.beginRun(function* (child: Context, transform: (n: number) => number) {
+        const base = yield* child.run(() => 10);
+        return yield* child.run(function* (grandchild) {
+          yield* grandchild.sleep(10);
+          return transform(base);
+        });
+      }, scale);
+      const b = yield* ctx.beginRun(function* (child) {
+        yield* child.sleep(20);
+        return scale(11);
+      });
+      return (yield* a) + (yield* b);
+    });
+    const turn = async (time: number, expected: string[]) => {
+      const store = new Store(sql, "tree");
+      const visited: string[] = [];
+      const create = store.createPromiseInternal.bind(store);
+      store.createPromiseInternal = (...args) => {
+        visited.push(args[0]);
+        return create(...args);
+      };
+      const outcome = await executeUntilBlocked({ store, workflow, args: [], env: {}, service: "APP", now: () => time });
+      assert.deepEqual(visited.sort(), expected.sort());
+      return outcome.kind;
+    };
+    assert.equal(await turn(0, ["tree:1", "tree:2", "tree:2.1", "tree:3", "tree:3.1", "tree:2.2", "tree:2.2.1"]), "blocked");
+    assert.equal(await turn(11, []), "blocked");
+    assert.equal(await turn(21, []), "settled");
+    assert.equal(new Store(sql, "tree").getInternal("tree")?.value, 42);
+  }
+
+  {
+    const sql = makeSql();
+    Store.migrate(sql);
+    const store = new Store(sql, "implicit");
+    store.createPromiseInternal("implicit", {}, {}, 10000, 0);
+    const workflow = quickjs(wasm, function* (ctx) {
+      yield* ctx.beginRun(function* (child) { yield* child.sleep(10); });
+      throw new Error("parent failed");
+    });
+    const turn = (time: number) => executeUntilBlocked({ store, workflow, args: [], env: {}, service: "APP", now: () => time });
+    assert.equal((await turn(0)).kind, "blocked");
+    assert.equal((await turn(11)).kind, "settled");
+    assert.equal(store.getInternal("implicit:1")?.state, "resolved");
+    assert.equal(store.getInternal("implicit")?.state, "rejected");
+    assert.equal(store.getInternal("implicit")?.value, "parent failed");
+  }
+
+  for (const mode of ["child", "oversized"]) {
+    const sql = makeSql();
+    Store.migrate(sql);
+    const store = new Store(sql, mode);
+    store.createPromiseInternal(mode, {}, {}, 10000, 0);
+    const workflow = quickjs(wasm, function* (ctx) {
+      const data = new Uint8Array(ctx.id === "oversized" ? 2_000_000 : 1);
+      if (ctx.id === "child") yield* ctx.run(function* (child) { yield* child.sleep(10); });
+      else yield* ctx.sleep(10);
+      return data.length;
+    });
+    const turn = (time: number) => executeUntilBlocked({ store, workflow, args: [], env: {}, service: "APP", now: () => time });
+    assert.equal((await turn(0)).kind, "blocked");
+    assert.equal(sql.exec("SELECT 1 FROM __resonate_v1_snapshot").toArray().length, mode === "child" ? 1 : 0);
+    assert.equal((await turn(12)).kind, "settled");
+    assert.equal(store.getInternal(mode)?.value, mode === "child" ? 1 : 2_000_000);
   }
 
   console.log("ok: all deterministic lifecycle tests passed");

@@ -2,3 +2,5 @@ node_modules
 .wrangler
 .dev.vars
 dist
+src/resonate/engine.generated.ts
+generated/workflows.txt
